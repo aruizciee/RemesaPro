@@ -26,7 +26,14 @@ _RE_DECIMAL_AMOUNT = re.compile(r"(?<![\d.,])(\d{1,3}(?:[.,]\d{3})*[.,]\d{2})(?!
 # Solo miles, sin parte decimal: "1.256" → 1256. El (?![.,]?\d) evita que
 # "1.234,56" genere además un candidato erróneo de 1234.
 _RE_THOUSANDS_NODEC = re.compile(r"(?<![\d.,])(\d{1,3}(?:\.\d{3})+)(?![.,]?\d)")
-_RE_WHOLE_EURO = re.compile(r"(\d+)\s*€")
+_PDF_AMOUNT = r"(?:\d{1,3}(?:\.\d{3})+(?:,\d{2})?|\d{1,3}(?:,\d{3})+(?:\.\d{2})?|\d+(?:[.,]\d{2})?)"
+_RE_CURRENCY_AMOUNT = re.compile(
+    rf"(?<![\w.,+−-])({_PDF_AMOUNT})\s*(?:€|EUR\b)", re.IGNORECASE
+)
+_RE_TOTAL_AMOUNT = re.compile(
+    rf"\b(?:total\s+gastos|cantidad\s+total|total)\b\s*:?\s*"
+    rf"({_PDF_AMOUNT})(?![\w.,])(?:\s*(?:€|EUR\b))?", re.IGNORECASE
+)
 _RE_NOMBRE = re.compile(r"[Nn]ombre:\s*(.+)")
 
 APP_VERSION = 7  # Matches GitHub build number
@@ -2536,63 +2543,31 @@ def extract_info_from_excel(xlsx_path, db_df):
         return None, 0.0, "ERROR", None
 
 
+def extract_pdf_amount(pages):
+    """Read the amount only from the report on the first page.
+
+    Bare numbers away from a total can be IDs, account numbers or timestamps.
+    A total must be adjacent to its value on the same page, not merely within
+    a character-distance window that can reach unrelated attachment text.
+    """
+    pages = pages[:1]
+    for label in (r"total\s+gastos", r"cantidad\s+total", r"total"):
+        for text in pages:
+            for match in _RE_TOTAL_AMOUNT.finditer(text):
+                if re.match(rf"{label}\b", match.group(), re.IGNORECASE):
+                    return parse_amount(match.group(1))
+    amounts = [parse_amount(match.group(1))
+               for text in pages for match in _RE_CURRENCY_AMOUNT.finditer(text)]
+    return max(amounts, default=0.0)
+
+
 def extract_info_from_pdf(pdf_path, db_df):
     try:
         reader = pypdf.PdfReader(pdf_path)
-        # Read all pages (not just first) to handle multi-page documents
-        text = "\n".join(
-            page.extract_text() or "" for page in reader.pages
-        )
-
-        # 1. Amount — use pre-compiled regex
-        # Cada candidato es (posición, valor, longitud del texto capturado):
-        # si dos patrones casan en la misma posición gana el más largo, que es
-        # el que abarca el número completo.
-        amount = 0.0
-        candidates = []
-        for m in _RE_DECIMAL_AMOUNT.finditer(text):
-            try:
-                candidates.append((m.start(), parse_amount(m.group(1)), len(m.group(1))))
-            except (ValueError, TypeError):
-                pass
-        # Thousands-only format: "1.256" → 1256 (European, no decimal part)
-        for m in _RE_THOUSANDS_NODEC.finditer(text):
-            try:
-                val = float(m.group(1).replace('.', ''))
-                candidates.append((m.start(), val, len(m.group(1))))
-            except (ValueError, TypeError):
-                pass
-        for m in _RE_WHOLE_EURO.finditer(text):
-            try:
-                candidates.append((m.start(), float(m.group(1)), len(m.group(1))))
-            except (ValueError, TypeError):
-                pass
-
-        # Search for total label — support multiple formats
-        total_labels = ["total gastos", "cantidad total", "total"]
-        total_idx = -1
-        for label in total_labels:
-            idx = text.lower().find(label)
-            if idx != -1:
-                total_idx = idx
-                break
-
-        if total_idx != -1:
-            closest_val = None
-            min_dist = 1000
-            best_len = 0
-            for start, val, length in candidates:
-                dist = start - total_idx
-                if not (0 < dist < 200):
-                    continue
-                # Más cercano a la etiqueta; a igual distancia, la captura más larga
-                if dist < min_dist or (dist == min_dist and length > best_len):
-                    min_dist = dist
-                    best_len = length
-                    closest_val = val
-            amount = closest_val if closest_val is not None else (max([c[1] for c in candidates]) if candidates else 0.0)
-        else:
-            amount = max([c[1] for c in candidates]) if candidates else 0.0
+        # Keep page boundaries: an attachment must not supply the report's total.
+        pages = [page.extract_text() or "" for page in reader.pages]
+        text = "\n".join(pages)
+        amount = extract_pdf_amount(pages)
 
         # 2. Name - Extract from PDF content first (most reliable), then filename
         filename = os.path.basename(pdf_path)
