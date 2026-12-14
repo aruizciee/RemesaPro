@@ -32,3 +32,7 @@ Thumbs.db
 # Tests temporales
 TEST_REMESA_*.xlsx
 REMESA_GENERADA_*.xlsx
+
+# Datos bancarios locales
+remesa_session.json
+REMESA_SEPA_*.xml

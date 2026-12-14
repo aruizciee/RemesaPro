@@ -7,15 +7,19 @@ import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 from datetime import datetime
 from openpyxl.styles import PatternFill, Font
-from openpyxl.utils import get_column_letter
 import threading
+import queue
+import math
+import openpyxl
+import tempfile
+from decimal import Decimal
 import sys
 import json
 import unicodedata
 import platform
 import subprocess
 from urllib import request as urllib_request
-from xml.etree.ElementTree import Element, SubElement, ElementTree, indent
+from xml.etree.ElementTree import Element, SubElement, tostring, fromstring, indent
 import ssl
 
 # Pre-compiled regex patterns
@@ -231,6 +235,26 @@ def sepa_text(value, max_length, fallback=""):
 
 # ── Estado de cada línea de la remesa ─────────────────────────────────────────
 # (estado, color de la fila, es un problema, motivo)
+def format_euros(amount):
+    return f"{amount:,.2f}".translate(str.maketrans(",.", ".,"))
+
+
+def payment_total(payments):
+    """Suma exactamente las cantidades de dos decimales que recibe el banco."""
+    return sum((Decimal(f"{r['IMPORTE']:.2f}") for r in payments), Decimal("0.00"))
+
+
+def manual_amount(text):
+    if not re.fullmatch(r"[+-]?(?:\d+(?:[.,]\d{1,2})?|\d{1,3}(?:\.\d{3})+(?:,\d{1,2})?|"
+                        r"\d{1,3}(?:,\d{3})+(?:\.\d{1,2})?)",
+                        text.strip().removesuffix("€").strip()):
+        raise ValueError("Introduce un importe como 1234,56 o 1.234,56.")
+    amount = parse_amount(text)
+    if not math.isfinite(amount):
+        raise ValueError("Importe fuera de rango.")
+    return amount
+
+
 def payment_issue(record):
     """Clasifica una línea: OK, o el problema que impide pagarla."""
     name = str(record.get('NOMBRE', ''))
@@ -248,8 +272,14 @@ def payment_issue(record):
     reason = iban_error(iban)
     if reason:
         return ("IBAN NO VÁLIDO", "error", True, f"IBAN incorrecto: {reason}")
-    if amount <= 0:
-        return ("SIN IMPORTE", "warn", True, "el importe es 0 € o negativo")
+    if not clean_db_value(record.get("NOMBRE")) or not sepa_text(name, 70):
+        return ("ERROR", "error", True, "falta el nombre del proveedor")
+    if name.startswith(("REVISAR:", "AMBIGUO:", "NO NAME (")):
+        return ("AMBIGUO", "warn", True, "confirma el nombre del proveedor")
+    if amount >= 1e16:
+        return ("ERROR", "error", True, "el importe excede la precisión admitida en el XML")
+    if not math.isfinite(amount) or round(amount, 2) <= 0:
+        return ("SIN IMPORTE", "warn", True, "el importe debe ser válido y mayor que cero")
     return ("OK", "ok", False, None)
 
 
@@ -275,7 +305,7 @@ SEPA_REQUIRED_FIELDS = {
     "sepa_cif": "CIF/NIF",
     "sepa_iban": "IBAN de la empresa",
 }
-_RE_BIC = re.compile(r"^[A-Z]{6}[A-Z0-9]{2}([A-Z0-9]{3})?$")
+_RE_BIC = re.compile(r"^[A-Z]{6}[A-Z2-9][A-NP-Z0-9]([A-Z0-9]{3})?$")
 
 
 def sepa_config_errors(config):
@@ -285,6 +315,10 @@ def sepa_config_errors(config):
     for key, label in SEPA_REQUIRED_FIELDS.items():
         if not str(cfg.get(key, "")).strip():
             errors.append(f"Falta «{label}».")
+    if cfg["sepa_nombre"] and not sepa_text(cfg["sepa_nombre"], 70):
+        errors.append("El nombre de la empresa debe contener caracteres admitidos por SEPA.")
+    if len(cfg["sepa_cif"].strip()) > 35:
+        errors.append("El CIF/NIF no puede superar los 35 caracteres.")
     debtor_iban = cfg.get("sepa_iban", "")
     if str(debtor_iban).strip():
         reason = iban_error(debtor_iban)
@@ -292,9 +326,9 @@ def sepa_config_errors(config):
             errors.append(f"El IBAN de la empresa no es válido: {reason}.")
     bic = normalize_iban(cfg.get("sepa_bic", ""))
     if bic and not _RE_BIC.match(bic):
-        errors.append("El BIC/SWIFT debe tener 8 u 11 caracteres (p. ej. BSCHESMMXXX).")
+        errors.append("Comprueba el BIC/SWIFT de 8 u 11 caracteres (p. ej. BSCHESMMXXX).")
     pais = str(cfg.get("sepa_pais", "")).strip().upper()
-    if pais and len(pais) != 2:
+    if pais and not re.fullmatch(r"[A-Z]{2}", pais):
         errors.append("El país debe ser el código ISO de 2 letras (p. ej. ES).")
     return errors
 
@@ -348,10 +382,56 @@ def find_db_row(db_df, name):
     target = normalize_text(name)
     if not target:
         return None
-    for _, row in db_df.iterrows():
-        if normalize_text(str(row.get('NOMBRE', ''))) == target:
-            return row
-    return None
+    matches = db_df[db_df["NOMBRE"].map(normalize_text) == target]
+    if matches.empty or matches["IBAN"].map(normalize_iban).nunique() > 1:
+        return None
+    return matches.iloc[0]
+
+
+def save_provider_changes(path, changes):
+    """Modifica solo los campos solicitados de la primera hoja, sin reconstruir el libro."""
+    path = os.path.abspath(path)
+    original = os.stat(path)
+    workbook = openpyxl.load_workbook(path)
+    sheet = workbook.worksheets[0]
+    columns = {str(cell.value).strip(): cell.column for cell in sheet[1]}
+    if not REQUIRED_DB_COLUMNS.issubset(columns):
+        raise ValueError("Comprueba las columnas NOMBRE e IBAN.")
+    indices = {}
+    for row in range(2, sheet.max_row + 1):
+        key = normalize_text(sheet.cell(row, columns["NOMBRE"]).value)
+        if key:
+            indices.setdefault(key, []).append(row)
+    for name, field, previous, value in changes:
+        key = normalize_text(name)
+        matches = indices.get(key, [])
+        if not key or len(matches) > 1 or bool(matches) != (previous is not None):
+            raise ValueError(f"Revisa el proveedor «{name}» en el Excel antes de actualizarlo.")
+        if matches:
+            row = matches[0]
+        else:
+            row = sheet.max_row + 1
+            cell = sheet.cell(row, columns["NOMBRE"], name)
+            cell.data_type = "s"
+            indices[key] = [row]
+        if field not in columns:
+            columns[field] = sheet.max_column + 1
+            sheet.cell(1, columns[field], field)
+        cell = sheet.cell(row, columns[field])
+        if cell.data_type == "f" or clean_db_value(cell.value) != (previous or ""):
+            raise ValueError(f"El dato de «{name}» ha cambiado o contiene una fórmula. Revisa el Excel.")
+        cell.value = value
+        cell.data_type = "s"
+
+    with tempfile.TemporaryDirectory(dir=os.path.dirname(path)) as folder:
+        temporary = os.path.join(folder, "proveedores.xlsx")
+        workbook.save(temporary)
+        refreshed = read_database(temporary)
+        if os.stat(path).st_mtime_ns != original.st_mtime_ns:
+            raise ValueError("La base ha cambiado durante el guardado. Vuelve a analizarla.")
+        os.chmod(temporary, original.st_mode)
+        os.replace(temporary, path)
+    return refreshed
 
 
 class AutocompleteEntry(tk.Entry):
@@ -381,6 +461,7 @@ class AutocompleteEntry(tk.Entry):
         self.on_focus_out = on_focus_out  # el foco salió del campo
         self.max_results = max_results
         self._popup = None
+        self._focus_timer = None
         self._listbox = None
         self.set_values(values or [])
 
@@ -491,6 +572,9 @@ class AutocompleteEntry(tk.Entry):
             self._popup.withdraw()
 
     def _destroy_popup(self):
+        if self._focus_timer is not None:
+            self.after_cancel(self._focus_timer)
+            self._focus_timer = None
         if self._popup_alive():
             try:
                 self._popup.destroy()
@@ -580,9 +664,12 @@ class AutocompleteEntry(tk.Entry):
 
     def _on_focus_out_event(self, event):
         # Se retrasa para que un clic sobre la lista llegue a procesarse.
-        self.after(150, self._close_after_focus_out)
+        if self._focus_timer is not None:
+            self.after_cancel(self._focus_timer)
+        self._focus_timer = self.after(150, self._close_after_focus_out)
 
     def _close_after_focus_out(self):
+        self._focus_timer = None
         if self._pointer_over_popup():
             return
         self.hide_list()
@@ -601,22 +688,28 @@ class AutocompleteEntry(tk.Entry):
             return False
 
 
+def dialog_header(window, title):
+    tk.Label(window, text=title, bg="#112940", fg="white", font=("Helvetica", 13, "bold"),
+             anchor="w", padx=20, pady=14, wraplength=600).pack(fill="x", pady=(0, 10))
+
+
 class AmbiguityResolverDialog(tk.Toplevel):
     def __init__(self, parent, candidates_with_ibans, callback, manual_edit_callback=None):
         super().__init__(parent)
-        self.title("Resolver Ambigüedad")
-        self.geometry("600x450")
+        self.transient(parent)
+        self.bind("<Escape>", lambda _: self.destroy())
+        self.grab_set()
+        self.title("Seleccionar proveedor")
+        self.geometry("720x450")
         self.callback = callback
         self.manual_edit_callback = manual_edit_callback
         self.selected_name = None
         self.selected_iban = None
         
         # Header
-        tk.Label(self, text="Se encontraron múltiples coincidencias.", 
-                 font=("Helvetica", 12, "bold")).pack(pady=10)
-        tk.Label(self, text="Selecciona el registro correcto:", 
-                 font=("Helvetica", 10)).pack(pady=5)
-        
+        dialog_header(self, "Selecciona la cuenta del proveedor")
+        tk.Label(self, text="Hay varias coincidencias. Comprueba el nombre y el IBAN antes de elegir.").pack(pady=5)
+
         # Listbox with candidates
         list_frame = tk.Frame(self)
         list_frame.pack(fill=tk.BOTH, expand=True, padx=20, pady=10)
@@ -637,17 +730,15 @@ class AmbiguityResolverDialog(tk.Toplevel):
         
         # Add "None of these" option
         self.listbox.insert(tk.END, "")  # Separator
-        self.listbox.insert(tk.END, "❌ Ninguna de estas (Editar manualmente)")
+        self.listbox.insert(tk.END, "Ninguna de estas · Editar manualmente")
         
         # Buttons
         btn_frame = tk.Frame(self)
         btn_frame.pack(pady=10)
         
-        tk.Button(btn_frame, text="✓ Seleccionar", command=self.select, 
-                  bg="#c8e6c9", font=("Helvetica", 10, "bold")).pack(side=tk.LEFT, padx=5)
-        tk.Button(btn_frame, text="Cancelar", command=self.destroy, 
-                  font=("Helvetica", 10)).pack(side=tk.LEFT, padx=5)
-        
+        ttk.Button(btn_frame, text="Seleccionar", command=self.select, style="Main.TButton").pack(side=tk.LEFT, padx=5)
+        ttk.Button(btn_frame, text="Cancelar", command=self.destroy, style="Soft.TButton").pack(side=tk.LEFT, padx=5)
+
         # Double-click to select
         self.listbox.bind("<Double-Button-1>", lambda e: self.select())
         
@@ -682,14 +773,18 @@ class SepaConfigDialog(tk.Toplevel):
     """Dialog to configure SEPA debtor (ordenante) details and the default concept."""
     def __init__(self, parent, config, save_callback):
         super().__init__(parent)
-        self.title("Configuración - Ordenante SEPA y concepto")
-        self.geometry("620x560")
+        self.transient(parent)
+        self.bind("<Escape>", lambda _: self.destroy())
+        self.grab_set()
+        self.title("Configuración · Ordenante SEPA y concepto")
+        self.resizable(True, False)
         self.save_callback = save_callback
 
-        tk.Label(self, text="Datos del Ordenante (Empresa)", font=("Helvetica", 12, "bold")).pack(pady=10)
+        dialog_header(self, "Datos del ordenante SEPA")
 
         form = tk.Frame(self)
         form.pack(fill=tk.X, padx=20, pady=5)
+        form.columnconfigure(1, weight=1)
 
         fields = [
             ("Nombre empresa:", "sepa_nombre"),
@@ -707,13 +802,13 @@ class SepaConfigDialog(tk.Toplevel):
         for i, (label, key) in enumerate(fields):
             tk.Label(form, text=label, anchor="w").grid(row=i, column=0, sticky="w", pady=3)
             var = tk.StringVar(value=config.get(key, SEPA_DEFAULTS.get(key, "")))
-            width = 50 if key in ("sepa_nombre", "sepa_direccion", "sepa_iban") else 30
-            tk.Entry(form, textvariable=var, width=width).grid(row=i, column=1, pady=3, padx=5)
+            ttk.Entry(form, textvariable=var, style="Form.TEntry", width=50).grid(
+                row=i, column=1, sticky="ew", pady=2, padx=5)
             self.vars[key] = var
 
         ttk.Separator(self, orient="horizontal").pack(fill=tk.X, padx=20, pady=10)
 
-        tk.Label(self, text="Concepto de los pagos", font=("Helvetica", 12, "bold")).pack()
+        tk.Label(self, text="Concepto de los pagos", font=("Helvetica", 12, "bold")).pack(anchor="w", padx=20)
 
         concept_frame = tk.Frame(self)
         concept_frame.pack(fill=tk.X, padx=20, pady=5)
@@ -721,28 +816,29 @@ class SepaConfigDialog(tk.Toplevel):
         tk.Label(concept_frame, text="Concepto por defecto:", anchor="w").grid(row=0, column=0, sticky="w", pady=3)
         base_concept, include_description = concept_settings(config)
         self.concept_var = tk.StringVar(value=base_concept)
-        tk.Entry(concept_frame, textvariable=self.concept_var, width=45).grid(row=0, column=1, pady=3, padx=5)
+        concept_frame.columnconfigure(1, weight=1)
+        ttk.Entry(concept_frame, textvariable=self.concept_var, style="Form.TEntry", width=44).grid(
+            row=0, column=1, sticky="ew", pady=3, padx=5)
 
         self.concept_desc_var = tk.BooleanVar(value=include_description)
-        tk.Checkbutton(concept_frame, text="Añadir la descripción del archivo (FA26_PROVEEDOR_DESCRIPCIÓN)",
+        tk.Checkbutton(concept_frame, text="Añadir al concepto la descripción del nombre de archivo", highlightthickness=0,
                        variable=self.concept_desc_var,
                        command=self._update_concept_preview).grid(row=1, column=0, columnspan=2, sticky="w", pady=3)
 
-        self.lbl_concept_preview = tk.Label(concept_frame, text="", fg="gray", anchor="w", justify="left")
+        self.lbl_concept_preview = tk.Label(concept_frame, text="", fg="#006c65", anchor="w", justify="left", wraplength=560)
         self.lbl_concept_preview.grid(row=2, column=0, columnspan=2, sticky="w")
 
         tk.Label(concept_frame,
                  text="Solo se usa cuando el proveedor no tiene concepto en la base de datos.",
-                 fg="gray", anchor="w", justify="left").grid(row=3, column=0, columnspan=2, sticky="w", pady=(3, 0))
+                 fg="#50677e", anchor="w", justify="left").grid(row=3, column=0, columnspan=2, sticky="w", pady=(3, 0))
 
         self.concept_var.trace_add("write", lambda *_: self._update_concept_preview())
         self._update_concept_preview()
 
         btn_frame = tk.Frame(self)
         btn_frame.pack(pady=15)
-        tk.Button(btn_frame, text="💾 Guardar", command=self.save, bg="#c8e6c9",
-                  font=("Helvetica", 10, "bold")).pack(side=tk.LEFT, padx=5)
-        tk.Button(btn_frame, text="Cancelar", command=self.destroy).pack(side=tk.LEFT, padx=5)
+        ttk.Button(btn_frame, text="Guardar", command=self.save, style="Main.TButton").pack(side=tk.LEFT, padx=5)
+        ttk.Button(btn_frame, text="Cancelar", command=self.destroy, style="Soft.TButton").pack(side=tk.LEFT, padx=5)
 
     # Ejemplo real con el patrón de nombre de archivo que usa administración
     PREVIEW_FILENAME = "FA26_ALBERTO RUIZ_Taxi inauguracion.pdf"
@@ -756,7 +852,7 @@ class SepaConfigDialog(tk.Toplevel):
         self.lbl_concept_preview.config(text=f"Ejemplo: «{preview}»")
 
     def save(self):
-        result = {key: var.get() for key, var in self.vars.items()}
+        result = {key: var.get().strip() for key, var in self.vars.items()}
         result["concepto_defecto"] = clean_db_value(self.concept_var.get()) or DEFAULT_CONCEPT
         result["concepto_incluir_descripcion"] = bool(self.concept_desc_var.get())
         if self.save_callback:
@@ -768,7 +864,7 @@ class SepaConfigError(ValueError):
     """Los datos del ordenante están incompletos o son incorrectos."""
 
 
-def generate_sepa_xml(results, config, output_path=None, exec_date=None):
+def build_sepa_xml(results, config, exec_date=None):
     """Generate SEPA Credit Transfer XML (pain.001.001.03) from remesa results."""
     # Sin unos datos del ordenante correctos el banco rechaza el fichero entero
     config_errors = sepa_config_errors(config)
@@ -782,9 +878,9 @@ def generate_sepa_xml(results, config, output_path=None, exec_date=None):
         return None
 
     now = datetime.now()
-    msg_id = now.strftime("%Y%m%d%H%M%S")
+    msg_id = now.strftime("%Y%m%d%H%M%S%f")
     nb_txs = str(len(valid))
-    ctrl_sum = f"{sum(r['IMPORTE'] for r in valid):.2f}"
+    ctrl_sum = f"{payment_total(valid):.2f}"
 
     # Get config values with defaults
     cfg = {**SEPA_DEFAULTS, **{k: v for k, v in config.items() if k.startswith("sepa_")}}
@@ -816,17 +912,25 @@ def generate_sepa_xml(results, config, output_path=None, exec_date=None):
     svc = SubElement(SubElement(pmt, "PmtTpInf"), "SvcLvl")
     SubElement(svc, "Cd").text = "SEPA"
 
-    SubElement(pmt, "ReqdExctnDt").text = exec_date or now.strftime("%Y-%m-%d")
+    if exec_date is not None:
+        exec_date = datetime.strptime(exec_date, "%Y-%m-%d").date().isoformat()
+    SubElement(pmt, "ReqdExctnDt").text = exec_date or now.date().isoformat()
 
     # Debtor
     dbtr = SubElement(pmt, "Dbtr")
     SubElement(dbtr, "Nm").text = sepa_text(cfg["sepa_nombre"], 70)
-    addr = SubElement(dbtr, "PstlAdr")
-    SubElement(addr, "PstCd").text = sepa_text(cfg["sepa_cp"], 16)
-    SubElement(addr, "TwnNm").text = sepa_text(cfg["sepa_ciudad"], 35)
-    SubElement(addr, "CtrySubDvsn").text = sepa_text(cfg["sepa_provincia"], 35)
-    SubElement(addr, "Ctry").text = cfg["sepa_pais"].strip().upper()
-    SubElement(addr, "AdrLine").text = sepa_text(cfg["sepa_direccion"], 70)
+    address = [
+        ("PstCd", sepa_text(cfg["sepa_cp"], 16)),
+        ("TwnNm", sepa_text(cfg["sepa_ciudad"], 35)),
+        ("CtrySubDvsn", sepa_text(cfg["sepa_provincia"], 35)),
+        ("Ctry", cfg["sepa_pais"].strip().upper()),
+        ("AdrLine", sepa_text(cfg["sepa_direccion"], 70)),
+    ]
+    if any(value for _, value in address):
+        addr = SubElement(dbtr, "PstlAdr")
+        for tag, value in address:
+            if value:
+                SubElement(addr, tag).text = value
     dbtr_org = SubElement(SubElement(SubElement(dbtr, "Id"), "OrgId"), "Othr")
     SubElement(dbtr_org, "Id").text = cfg["sepa_cif"]
 
@@ -837,7 +941,12 @@ def generate_sepa_xml(results, config, output_path=None, exec_date=None):
 
     # Debtor Agent (Bank)
     dbtr_agt = SubElement(pmt, "DbtrAgt")
-    SubElement(SubElement(dbtr_agt, "FinInstnId"), "BIC").text = normalize_iban(cfg["sepa_bic"])
+    institution = SubElement(dbtr_agt, "FinInstnId")
+    bic = normalize_iban(cfg["sepa_bic"])
+    if bic:
+        SubElement(institution, "BIC").text = bic
+    else:
+        SubElement(SubElement(institution, "Othr"), "Id").text = "NOTPROVIDED"
 
     SubElement(pmt, "ChrgBr").text = "SLEV"
 
@@ -877,82 +986,87 @@ def generate_sepa_xml(results, config, output_path=None, exec_date=None):
         # Máximo 140 caracteres, nunca vacío y sin caracteres que el banco rechace
         SubElement(rmt, "Ustrd").text = sepa_text(concept, 140, fallback=base_concept)
 
-    # Write XML
+    indent(doc, space="  ")
+    return ('<?xml version="1.0" encoding="UTF-8" standalone="no"?>\n'
+            + tostring(doc, encoding="unicode"))
+
+
+def generate_sepa_xml(results, config, output_path=None, exec_date=None):
+    content = build_sepa_xml(results, config, exec_date)
+    if not content:
+        return None
     if output_path is None:
-        timestamp = now.strftime("%Y%m%d_%H%M%S")
-        output_path = f"REMESA_SEPA_{timestamp}.xml"
-
-    tree = ElementTree(doc)
-    indent(tree, space="  ")
-    tree.write(output_path, encoding="UTF-8", xml_declaration=True)
-
-    # Add standalone="no" attribute (standard SEPA requirement)
-    with open(output_path, 'r', encoding='utf-8') as f:
-        content = f.read()
-    content = content.replace("<?xml version='1.0' encoding='UTF-8'?>",
-                              '<?xml version="1.0" encoding="UTF-8" standalone="no"?>')
+        output_path = f"REMESA_SEPA_{datetime.now():%Y%m%d_%H%M%S_%f}.xml"
     with open(output_path, 'w', encoding='utf-8') as f:
         f.write(content)
-
     return output_path
 
 
 class EditDialog(tk.Toplevel):
     def __init__(self, parent, result_data, db_df, save_callback):
         super().__init__(parent)
-        self.title("Editar Detalle")
-        self.geometry("500x400")
-        self.result_data = result_data
+        self.transient(parent)
+        self.bind("<Escape>", lambda _: self.destroy())
+        self.grab_set()
+        self.title("Editar pago")
+        self.resizable(True, False)
+        self.result_data = result_data.copy()
         self.db_df = db_df
         self.save_callback = save_callback
+        self.original = result_data
         
-        # Styles
-        PADDING = 10
+        PADDING = 20
         
         # Current Info
-        tk.Label(self, text=f"Archivo: {result_data['FILENAME']}", font=("bold", 10)).pack(pady=PADDING)
+        dialog_header(self, result_data["FILENAME"])
         
         # Form
         input_frame = tk.Frame(self)
         input_frame.pack(fill=tk.X, padx=PADDING)
+        input_frame.columnconfigure(1, weight=1)
         
         tk.Label(input_frame, text="Nombre:").grid(row=0, column=0, sticky="w")
         self.name_var = tk.StringVar(value=result_data['NOMBRE'])
         self.name_entry = AutocompleteEntry(
             input_frame, values=self._db_names(), textvariable=self.name_var,
-            on_select=self._on_provider_selected, width=40,
+            on_select=self._on_provider_selected, width=48, relief="flat", highlightthickness=1,
+            highlightbackground="#bfceda", highlightcolor="#006c65"
         )
-        self.name_entry.grid(row=0, column=1, pady=5)
-        tk.Label(input_frame, text="(escribe y elige de la lista)",
-                 fg="gray").grid(row=0, column=2, sticky="w", padx=5)
-        
+        self.name_entry.grid(row=0, column=1, sticky="ew", pady=5, ipady=4)
+
         tk.Label(input_frame, text="IBAN:").grid(row=1, column=0, sticky="w")
         self.iban_var = tk.StringVar(value=result_data['IBAN'])
-        tk.Entry(input_frame, textvariable=self.iban_var, width=40).grid(row=1, column=1, pady=5)
+        ttk.Entry(input_frame, textvariable=self.iban_var, style="Input.TEntry").grid(
+            row=1, column=1, sticky="ew", pady=5)
         
         tk.Label(input_frame, text="Importe:").grid(row=2, column=0, sticky="w")
-        self.amount_var = tk.StringVar(value=str(result_data['IMPORTE']))
-        tk.Entry(input_frame, textvariable=self.amount_var, width=20).grid(row=2, column=1, pady=5, sticky="w")
+        self.amount_var = tk.StringVar(value=format_euros(result_data["IMPORTE"]))
+        ttk.Entry(input_frame, textvariable=self.amount_var, style="Input.TEntry").grid(
+            row=2, column=1, sticky="ew", pady=5)
 
         tk.Label(input_frame, text="Concepto:").grid(row=3, column=0, sticky="w")
         self.concepto_var = tk.StringVar(value=result_data.get('CONCEPTO_NORMA', ''))
-        tk.Entry(input_frame, textvariable=self.concepto_var, width=40).grid(row=3, column=1, pady=5)
+        ttk.Entry(input_frame, textvariable=self.concepto_var, style="Input.TEntry").grid(
+            row=3, column=1, sticky="ew", pady=5)
 
         # Actions
         btn_frame = tk.Frame(self)
         btn_frame.pack(fill=tk.X, pady=20, padx=PADDING)
         
         # 1. Open PDF
-        tk.Button(btn_frame, text="📄 Abrir PDF Original", command=self.open_pdf, bg="#e1f5fe").pack(fill=tk.X, pady=5)
+        ttk.Button(btn_frame, text="Abrir archivo original", command=self.open_pdf, style="Soft.TButton").pack(fill=tk.X, pady=5)
         
         # 2. Add to DB Checkbox
         self.add_db_var = tk.BooleanVar(value=False)
-        self.chk_db = tk.Checkbutton(btn_frame, text="Añadir/Actualizar este Nombre e IBAN a la Base de Datos", variable=self.add_db_var)
-        self.chk_db.pack(fill=tk.X, pady=5)
+        self.chk_db = tk.Checkbutton(btn_frame, text="Guardar nombre e IBAN en la base de proveedores",
+                                     highlightthickness=0, variable=self.add_db_var)
+        self.chk_db.pack(anchor="w", pady=10)
+        if self.db_df is None:
+            self.chk_db.configure(state="disabled")
         
         # Save Buttons
-        tk.Button(btn_frame, text="💾 Guardar Cambios", command=self.save, bg="#c8e6c9").pack(side=tk.RIGHT, padx=5)
-        tk.Button(btn_frame, text="Cancelar", command=self.destroy).pack(side=tk.RIGHT)
+        ttk.Button(btn_frame, text="Guardar cambios", command=self.save, style="Main.TButton").pack(side=tk.RIGHT, padx=5)
+        ttk.Button(btn_frame, text="Cancelar", command=self.destroy, style="Soft.TButton").pack(side=tk.RIGHT)
 
     def _db_names(self):
         """Nombres de proveedor disponibles en la base de datos."""
@@ -964,19 +1078,18 @@ class EditDialog(tk.Toplevel):
         """Al elegir un proveedor se rellenan IBAN y concepto desde la BD."""
         row = find_db_row(self.db_df, name)
         if row is None:
+            self.iban_var.set("")
             return
-        iban = clean_db_value(row.get('IBAN'))
-        if iban:
-            self.iban_var.set(iban)
+        self.iban_var.set(clean_db_value(row.get("IBAN")))
         concepto = clean_db_value(row.get('CONCEPTO_NORMA'))
-        if concepto:
+        if concepto or self.original.get("CONCEPTO_ORIGEN") == CONCEPT_FROM_DB:
             self.concepto_var.set(concepto)
 
     def open_pdf(self):
         try:
             filepath = self.result_data.get('FULLPATH')
             if not filepath or not os.path.exists(filepath):
-                messagebox.showerror("Error", "No se encuentra el archivo PDF.")
+                messagebox.showerror("Error", "No se encuentra el archivo original.")
                 return
             system = platform.system()
             if system == "Windows":
@@ -986,16 +1099,24 @@ class EditDialog(tk.Toplevel):
             else:
                 subprocess.Popen(["xdg-open", filepath])
         except Exception as e:
-            messagebox.showerror("Error", f"No se pudo abrir PDF: {e}")
+            messagebox.showerror("Error", f"No se pudo abrir el archivo: {e}")
 
     def save(self):
-        # Update result data
-        self.result_data['NOMBRE'] = self.name_var.get()
-        self.result_data['IBAN'] = self.iban_var.get()
         try:
-            self.result_data['IMPORTE'] = float(self.amount_var.get().replace(',','.'))
-        except (ValueError, TypeError):
-            pass
+            amount = manual_amount(self.amount_var.get())
+        except ValueError as exc:
+            messagebox.showerror("Importe no válido", str(exc), parent=self)
+            return
+        if (normalize_text(self.name_var.get()) != normalize_text(self.result_data["NOMBRE"])
+                and normalize_iban(self.iban_var.get()) == normalize_iban(self.result_data["IBAN"])
+                and iban_is_valid(self.iban_var.get()) and not messagebox.askyesno(
+                    "Confirmar cuenta", "Has cambiado de proveedor. ¿Mantener el mismo IBAN?", parent=self)):
+            return
+        if self.iban_var.get().strip().upper() != "AMBIGUO":
+            self.result_data["AMBIGUOUS_CANDIDATES"] = None
+        self.result_data['NOMBRE'] = self.name_var.get().strip()
+        self.result_data['IBAN'] = self.iban_var.get().strip()
+        self.result_data['IMPORTE'] = amount
         concepto = self.concepto_var.get()
         if concepto != self.result_data.get('CONCEPTO_NORMA', ''):
             self.result_data['CONCEPTO_ORIGEN'] = CONCEPT_MANUAL
@@ -1003,7 +1124,7 @@ class EditDialog(tk.Toplevel):
         
         # Callback to update Treeview
         if self.save_callback:
-            self.save_callback(self.result_data, self.add_db_var.get())
+            self.save_callback(self.original, self.result_data, self.add_db_var.get())
         
         self.destroy()
 
@@ -1020,20 +1141,7 @@ def _get_ssl_context():
         return ssl.create_default_context(cafile=certifi.where())
     except ImportError:
         pass
-    # Try default context first
-    ctx = ssl.create_default_context()
-    try:
-        urllib_request.urlopen(
-            urllib_request.Request("https://api.github.com", headers={"User-Agent": "test"}),
-            timeout=5, context=ctx
-        )
-        return ctx
-    except ssl.SSLError:
-        # Fallback: unverified context (safe for read-only public API)
-        ctx = ssl.create_default_context()
-        ctx.check_hostname = False
-        ctx.verify_mode = ssl.CERT_NONE
-        return ctx
+    return ssl.create_default_context()
 
 
 def check_for_updates():
@@ -1064,12 +1172,13 @@ def check_for_updates():
 
 def download_and_apply_update(download_url, asset_name, status_callback=None):
     """Download the new version and replace the current executable."""
+    if not getattr(sys, "frozen", False) or platform.system() not in ("Windows", "Darwin"):
+        return False
     try:
         if status_callback:
             status_callback("Descargando actualización...")
 
         # Download to temp location
-        import tempfile
         tmp_dir = tempfile.mkdtemp()
         tmp_file = os.path.join(tmp_dir, asset_name)
         ctx = _get_ssl_context()
@@ -1124,36 +1233,72 @@ def download_and_apply_update(download_url, asset_name, status_callback=None):
         return False
 
 
+def attach_scrollbars(frame, widget):
+    """Reserva espacio para las barras solo cuando hay contenido fuera de vista."""
+    def scrollbar(orientation, row, column, command, sticky):
+        bar = ttk.Scrollbar(frame, orient=orientation, command=command)
+        bar.grid(row=row, column=column, sticky=sticky)
+
+        def update(first, last):
+            if float(first) <= 0 and float(last) >= 1:
+                bar.grid_remove()
+            else:
+                bar.grid()
+            bar.set(first, last)
+        return update
+
+    widget.grid(row=0, column=0, sticky="nsew")
+    frame.grid_columnconfigure(0, weight=1)
+    frame.grid_rowconfigure(0, weight=1)
+    widget.configure(yscrollcommand=scrollbar("vertical", 0, 1, widget.yview, "ns"),
+                     xscrollcommand=scrollbar("horizontal", 1, 0, widget.xview, "ew"))
+
+
 class SepaPreviewDialog(tk.Toplevel):
-    """Read-only preview of the SEPA XML before saving."""
+    """El resumen se lee del propio XML para mostrar los datos que verá el banco."""
     def __init__(self, parent, xml_content):
         super().__init__(parent)
-        self.title("Vista previa SEPA XML")
-        self.geometry("800x600")
+        self.transient(parent)
+        self.bind("<Escape>", lambda _: self.destroy())
+        self.grab_set()
+        self.title("Vista previa SEPA")
+        self.geometry(f"{min(1080, parent.winfo_screenwidth()-60)}x{min(630, parent.winfo_screenheight()-100)}")
+        self.configure(bg="white")
 
-        tk.Label(self, text="Vista previa del XML SEPA (solo lectura)",
-                 font=("Helvetica", 11, "bold")).pack(pady=8)
+        payment = fromstring(xml_content).find(".//{*}PmtInf")
+        date = datetime.strptime(payment.findtext("{*}ReqdExctnDt"), "%Y-%m-%d")
+        total = format_euros(Decimal(payment.findtext("{*}CtrlSum")))
+        count = payment.findtext("{*}NbOfTxs")
+        title = f"Total SEPA   {total} €     ·     Pagos   {count}     ·     Ejecución   {date:%d/%m/%Y}"
+        tk.Label(self, text=title, bg="#112940", fg="white", font=("Helvetica", 13, "bold"),
+                 anchor="w", padx=18, pady=16).pack(fill="x")
+        ttk.Button(self, text="Cerrar", style="Main.TButton", command=self.destroy).pack(
+            side="bottom", anchor="e", padx=16, pady=12)
+        tabs = ttk.Notebook(self)
+        tabs.pack(fill="both", expand=True, padx=16, pady=(16, 0))
 
-        frame = tk.Frame(self)
-        frame.pack(fill=tk.BOTH, expand=True, padx=10, pady=(0, 5))
+        def add_tab(title, widget, **options):
+            frame = ttk.Frame(tabs)
+            tabs.add(frame, text=title)
+            view = widget(frame, **options)
+            attach_scrollbars(frame, view)
+            return view
 
-        vsb = tk.Scrollbar(frame, orient="vertical")
-        hsb = tk.Scrollbar(frame, orient="horizontal")
-        text_widget = tk.Text(frame, wrap="none", font=("Consolas", 9),
-                              yscrollcommand=vsb.set, xscrollcommand=hsb.set,
-                              state="normal")
-        vsb.config(command=text_widget.yview)
-        hsb.config(command=text_widget.xview)
-
-        vsb.pack(side=tk.RIGHT, fill=tk.Y)
-        hsb.pack(side=tk.BOTTOM, fill=tk.X)
-        text_widget.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
-
-        text_widget.insert("1.0", xml_content)
-        text_widget.config(state="disabled")
-
-        tk.Button(self, text="Cerrar", command=self.destroy,
-                  font=("Helvetica", 10)).pack(pady=8)
+        columns = ("Beneficiario", "IBAN", "Importe (€)", "Concepto")
+        self.table = add_tab("  Transferencias  ", ttk.Treeview, columns=columns, show="headings")
+        for col, width in zip(columns, (190, 250, 120, 240)):
+            width = int(width * max(1.0, self.winfo_fpixels("1i") / 100))
+            anchor = "e" if col == "Importe (€)" else "w"
+            self.table.heading(col, text=col, anchor=anchor)
+            self.table.column(col, width=width, minwidth=width, anchor=anchor)
+        self.table.tag_configure("stripe", background="#f2f6fa")
+        for i, tx in enumerate(payment.findall("{*}CdtTrfTxInf")):
+            values = (tx.findtext("{*}Cdtr/{*}Nm"), tx.findtext("{*}CdtrAcct/{*}Id/{*}IBAN"),
+                      format_euros(Decimal(tx.findtext("{*}Amt/{*}InstdAmt"))), tx.findtext("{*}RmtInf/{*}Ustrd"))
+            self.table.insert("", "end", values=values, tags=("stripe",) if i % 2 else ())
+        raw = add_tab("  Código XML  ", tk.Text, wrap="none", font="TkFixedFont", padx=12, pady=12)
+        raw.insert("1.0", xml_content)
+        raw.config(state="disabled")
 
 
 class RemesaApp:
@@ -1162,8 +1307,16 @@ class RemesaApp:
 
     def __init__(self, root):
         self.root = root
-        self.root.title("Generador de Remesas - CIEE Pro")
-        self.root.geometry("1100x750")
+        self.root.title("RemesaPro · CIEE")
+        width, height = root.winfo_screenwidth(), root.winfo_screenheight()
+        # En pantallas con ampliación, reservar espacio para acciones y columnas.
+        available_w, available_h = width - 48, height - 90
+        scale = max(1.0, root.winfo_fpixels("1i") / 101)
+        scale = min(scale, max(1, available_w / 980), max(1, available_h / 590))
+        if root.winfo_fpixels("1i") > scale * 102:
+            root.tk.call("tk", "scaling", scale * 100 / 72)
+        self.root.geometry(f"{min(int(1320*scale), available_w)}x{min(int(800*scale), available_h)}")
+        self.root.minsize(min(int(980*scale), available_w), min(int(540*scale), available_h))
 
         # App icon
         self.base_path = getattr(sys, '_MEIPASS', os.path.dirname(os.path.abspath(__file__)))
@@ -1188,151 +1341,43 @@ class RemesaApp:
         # Load Config
         self.config = self.load_config()
 
-        # Styles
-        style = ttk.Style()
-        style.configure("TButton", font=("Helvetica", 10))
-        style.configure("Header.TLabel", font=("Helvetica", 14, "bold"), foreground="#2c3e50")
-        
-        # Header Frame
-        header_frame = ttk.Frame(root, padding="10")
-        header_frame.pack(fill=tk.X)
-        
-        try:
-            logo_path = os.path.join(self.base_path, LOGO_FILE)
-            if not os.path.exists(logo_path): logo_path = LOGO_FILE
-            
-            self.logo_img = tk.PhotoImage(file=logo_path)
-            h = self.logo_img.height()
-            if h > 80:
-                factor = int(h / 80)
-                if factor < 1: factor = 1
-                self.logo_img = self.logo_img.subsample(factor, factor)
-                
-            lbl_logo = ttk.Label(header_frame, image=self.logo_img)
-            lbl_logo.pack(side=tk.LEFT, padx=10)
-        except Exception: pass
+        self.busy = False
+        self.undo_state = None
+        self.source = None
+        tree_frame = self._build_workspace()
 
-        ttk.Label(header_frame, text="RemesaPro - Generador de Remesas", style="Header.TLabel").pack(side=tk.LEFT, padx=10)
-
-        # Version label + update button in header
-        self.version_label = ttk.Label(header_frame, text=f"v{APP_VERSION}", font=("Helvetica", 8), foreground="gray")
-        self.version_label.pack(side=tk.RIGHT, padx=5)
-        self.btn_update = ttk.Button(header_frame, text="🔄 Buscar actualizaciones", command=self.check_updates_manual)
-        self.btn_update.pack(side=tk.RIGHT, padx=5)
-
-        # Main Container
-        main_frame = ttk.Frame(root, padding="15")
-        main_frame.pack(fill=tk.BOTH, expand=True)
-
-        # Inputs
-        input_frame = ttk.LabelFrame(main_frame, text="Configuración", padding="10")
-        input_frame.pack(fill=tk.X, pady=(0, 10))
-
-        ttk.Label(input_frame, text="Carpeta de PDFs:").grid(row=0, column=0, sticky="w", padx=5, pady=5)
-        self.folder_var = tk.StringVar(value=self.config.get("last_folder", ""))
-        ttk.Entry(input_frame, textvariable=self.folder_var, width=80).grid(row=0, column=1, padx=5, pady=5)
-        ttk.Button(input_frame, text="Examinar", command=self.select_folder).grid(row=0, column=2, padx=5, pady=5)
-
-        ttk.Label(input_frame, text="Base de Datos:").grid(row=1, column=0, sticky="w", padx=5, pady=5)
-        self.db_var = tk.StringVar(value=self.config.get("last_db", ""))
-        ttk.Entry(input_frame, textvariable=self.db_var, width=80).grid(row=1, column=1, padx=5, pady=5)
-        ttk.Button(input_frame, text="Examinar", command=self.select_db).grid(row=1, column=2, padx=5, pady=5)
-
-        ttk.Label(input_frame, text="Fecha ejecución SEPA:").grid(row=2, column=0, sticky="w", padx=5, pady=5)
-        self.sepa_date_var = tk.StringVar(value=datetime.now().strftime("%d/%m/%Y"))
-        ttk.Entry(input_frame, textvariable=self.sepa_date_var, width=15).grid(row=2, column=1, padx=5, pady=5, sticky="w")
-        ttk.Label(input_frame, text="(DD/MM/AAAA)", foreground="gray").grid(row=2, column=2, padx=5, pady=5, sticky="w")
-
-
-        # Buttons
-        btn_frame = ttk.Frame(main_frame)
-        btn_frame.pack(fill=tk.X, pady=5)
-        
-        self.btn_process = ttk.Button(btn_frame, text="🔍 1. Analizar PDFs", command=self.start_processing_thread)
-        self.btn_process.pack(side=tk.LEFT, padx=5)
-        
-        self.btn_save = ttk.Button(btn_frame, text="💾 2. Guardar Excel", command=self.save_results, state="disabled")
-        self.btn_save.pack(side=tk.LEFT, padx=5)
-
-        self.btn_sepa = ttk.Button(btn_frame, text="🏦 3. Generar SEPA XML", command=self.generate_sepa, state="disabled")
-        self.btn_sepa.pack(side=tk.LEFT, padx=5)
-
-        self.btn_sepa_preview = ttk.Button(btn_frame, text="🔍 Vista previa XML", command=self.preview_sepa, state="disabled")
-        self.btn_sepa_preview.pack(side=tk.LEFT, padx=5)
-
-        ttk.Button(btn_frame, text="⚙ Configuración", command=self.open_sepa_config).pack(side=tk.LEFT, padx=5)
-
-        self.lbl_status = ttk.Label(btn_frame, text="Listo", font=("Helvetica", 9, "italic"))
-        self.lbl_status.pack(side=tk.LEFT, padx=15)
-        
-        # Filter checkbox
-        self.filter_var = tk.BooleanVar(value=False)
-        self.chk_filter = ttk.Checkbutton(btn_frame, text="Mostrar solo problemas (Ambiguos + Errores)", 
-                                          variable=self.filter_var, command=self.refresh_table)
-        self.chk_filter.pack(side=tk.RIGHT, padx=10)
-        
-        ttk.Label(btn_frame, text="(Doble clic en una celda para editarla)", foreground="gray").pack(side=tk.RIGHT)
-
-        # Progress bar
-        self.progress_var = tk.IntVar(value=0)
-        self.progressbar = ttk.Progressbar(main_frame, variable=self.progress_var, maximum=100)
-        self.progressbar.pack(fill=tk.X, pady=(0, 5))
-
-        # Búsqueda rápida sobre la tabla
-        search_frame = ttk.Frame(main_frame)
-        search_frame.pack(fill=tk.X)
-
-        ttk.Label(search_frame, text="🔎 Buscar:").pack(side=tk.LEFT)
-        self.search_var = tk.StringVar()
-        self.search_entry = ttk.Entry(search_frame, textvariable=self.search_var, width=35)
-        self.search_entry.pack(side=tk.LEFT, padx=5)
-        self.search_var.trace_add("write", lambda *_: self.refresh_table(persist=False))
-        ttk.Button(search_frame, text="✖", width=3,
-                   command=lambda: self.search_var.set("")).pack(side=tk.LEFT)
-        self.HINT_TEXT = "Ctrl+C/V: celdas · Ctrl+Mayús+C/V: proveedor · F2: editar"
-        self.lbl_hint = ttk.Label(search_frame, text=self.HINT_TEXT, foreground="gray")
-        self.lbl_hint.pack(side=tk.LEFT, padx=15)
-
-        # Treeview
-        tree_frame = ttk.Frame(main_frame)
-        tree_frame.pack(fill=tk.BOTH, expand=True, pady=10)
-        
         # Add hidden index column for proper mapping when filtered
         columns = ("idx", "archivo", "nombre_db", "iban", "importe", "concepto", "estado")
         self.tree = ttk.Treeview(tree_frame, columns=columns, show="headings", selectmode="extended")
 
         # Hide the index column
-        self.tree.column("idx", width=0, stretch=False)
+        self.tree.column("idx", width=0, minwidth=0, stretch=False)
         self.tree.heading("idx", text="")
 
-        self.tree.heading("archivo", text="Archivo PDF", command=lambda: self._sort_table("archivo"))
-        self.tree.heading("nombre_db", text="Nombre Detectado", command=lambda: self._sort_table("nombre_db"))
-        self.tree.heading("iban", text="IBAN", command=lambda: self._sort_table("iban"))
-        self.tree.heading("importe", text="Importe (€)", command=lambda: self._sort_table("importe"))
-        self.tree.heading("concepto", text="Concepto", command=lambda: self._sort_table("concepto"))
-        self.tree.heading("estado", text="Estado", command=lambda: self._sort_table("estado"))
+        self._sort_col = None
+        self._sort_reverse = False
+        self._update_headings()
+        for col, width in zip(columns[1:], (126, 128, 226, 110, 125, 165)):
+            width = int(width * scale)
+            self.tree.column(col, width=width, minwidth=width, anchor="e" if col == "importe" else "w")
 
-        self.tree.column("archivo", width=200)
-        self.tree.column("nombre_db", width=200)
-        self.tree.column("iban", width=200)
-        self.tree.column("importe", width=80, anchor="e")
-        self.tree.column("concepto", width=180)
-        self.tree.column("estado", width=120)
-        
-        vsb = ttk.Scrollbar(tree_frame, orient="vertical", command=self.tree.yview)
-        hsb = ttk.Scrollbar(tree_frame, orient="horizontal", command=self.tree.xview)
-        self.tree.configure(yscrollcommand=vsb.set, xscrollcommand=hsb.set)
-        
-        self.tree.grid(column=0, row=0, sticky='nsew')
-        vsb.grid(column=1, row=0, sticky='ns')
-        hsb.grid(column=0, row=1, sticky='ew')
-        tree_frame.grid_columnconfigure(0, weight=1)
-        tree_frame.grid_rowconfigure(0, weight=1)
-        
-        self.tree.tag_configure("ok", background="#d4edda")
-        self.tree.tag_configure("error", background="#f8d7da")
-        self.tree.tag_configure("warn", background="#fff3cd")
-        
+        attach_scrollbars(tree_frame, self.tree)
+
+        self.tree.tag_configure("stripe", background="#f7fafc")
+        self.tree.tag_configure("error", background="#fff1ef", foreground="#992f26")
+        self.tree.tag_configure("warn", background="#fff8e6", foreground="#835008")
+        self.empty = tk.Frame(self.tree, bg="white")
+        symbol = tk.Canvas(self.empty, width=58, height=50, bg="white", highlightthickness=0)
+        symbol.pack(pady=(0, 12))
+        symbol.create_oval(5, 1, 54, 49, fill="#d4f3ec", outline="")
+        symbol.create_rectangle(18, 12, 40, 37, fill="white", outline="#006c65", width=2)
+        for y in (19, 25, 31):
+            symbol.create_line(23, y, 35, y, fill="#006c65", width=2)
+        self.empty_title = tk.Label(self.empty, bg="white", fg="#18344d", font=("Helvetica", 15, "bold"))
+        self.empty_title.pack()
+        self.empty_detail = tk.Label(self.empty, bg="white", fg="#50677e", font=("Helvetica", 10))
+        self.empty_detail.pack(pady=(6, 0))
+
         # Doble clic: edita la celda; en Archivo/Estado abre la ventana de detalle
         self.tree.bind("<Double-1>", self.on_tree_double_click)
         self.tree.bind("<Button-1>", self._on_tree_click, add="+")
@@ -1340,6 +1385,9 @@ class RemesaApp:
 
         # Menú contextual y teclas
         self.tree.bind("<Button-3>", self._show_context_menu)
+        self.tree.bind("<Control-z>", self.undo)
+        if platform.system() == "Darwin":
+            self.tree.bind("<Command-z>", self.undo)
         self.tree.bind("<Delete>", lambda e: self._delete_selected_row())
         self.tree.bind("<F2>", lambda e: (self._edit_focused_cell(), "break")[1])
         self.tree.bind("<Return>", lambda e: (self._edit_focused_cell(), "break")[1])
@@ -1351,18 +1399,16 @@ class RemesaApp:
         self.tree.bind("<Control-Shift-V>", self._paste_provider)
 
         self._context_menu = tk.Menu(self.root, tearoff=0)
-        self._context_menu.add_command(label="✏️  Editar celda (F2)", command=self._edit_focused_cell)
-        self._context_menu.add_command(label="🗔  Editar en ventana…", command=self._edit_selected_row)
+        self._context_menu.add_command(label="Editar celda (F2)", command=self._edit_focused_cell)
+        self._context_menu.add_command(label="Editar en ventana…", command=self._edit_selected_row)
         self._context_menu.add_separator()
-        self._context_menu.add_command(label="📋  Copiar proveedor (Ctrl+Mayús+C)", command=self._copy_provider)
-        self._context_menu.add_command(label="📥  Pegar proveedor (Ctrl+Mayús+V)", command=self._paste_provider)
+        self._context_menu.add_command(label="Copiar proveedor (Ctrl+Mayús+C)", command=self._copy_provider)
+        self._context_menu.add_command(label="Pegar proveedor (Ctrl+Mayús+V)", command=self._paste_provider)
         self._context_menu.add_separator()
-        self._context_menu.add_command(label="🗑️  Eliminar de la remesa", command=self._delete_selected_row)
+        self._context_menu.add_command(label="Eliminar de la remesa", command=self._delete_selected_row)
 
         self.current_results = []
         self.loaded_db_df = None
-        self._sort_col = None
-        self._sort_reverse = False
 
         # Estado de edición en línea y portapapeles
         self._item_by_index = {}
@@ -1374,13 +1420,195 @@ class RemesaApp:
         self._editor_index = None
         self._committing = False
 
+        self.refresh_table(persist=False)
+
         # Restore previous session if available
-        self.root.after(200, self.load_session)
+        self.root.after_idle(self.load_session)
 
         # Check for updates on startup (in background thread)
-        threading.Thread(target=self._auto_check_updates, daemon=True).start()
+        if getattr(sys, "frozen", False):
+            threading.Thread(target=self._auto_check_updates, daemon=True).start()
+
+    def _build_workspace(self):
+        """Construye la pantalla de revisión. Los filtros nunca limitan la exportación."""
+        root = self.root
+        navy, ink, muted = "#112940", "#18344d", "#50677e"
+        accent, line, canvas = "#006c65", "#d9e3eb", "#f2f6fa"
+        family = {"Windows": "Segoe UI", "Darwin": "Helvetica Neue"}.get(platform.system(), "DejaVu Sans")
+        normal, bold = (family, 10), (family, 10, "bold")
+        style = ttk.Style(root)
+        style.theme_use("clam")
+        root.configure(bg=canvas)
+        for key, bg, fg, hover in [
+            ("Soft", "#eaf0f6", ink, "#dce7f1"), ("Main", accent, "white", "#00564f"),
+            ("Nav", "#223e56", "white", "#30516c"), ("Active", "#d4f3ec", "#005e57", "#bdebe2"),
+        ]:
+            name = key + ".TButton"
+            style.configure(name, background=bg, foreground=fg, font=bold, padding=(12, 8),
+                            borderwidth=0, relief="flat", anchor="center", focuscolor=fg)
+            style.map(name, background=[("disabled", "#edf1f5"), ("active", hover)],
+                      foreground=[("disabled", "#738397")])
+        for kind in ("Vertical.TScrollbar", "Horizontal.TScrollbar"):
+            style.configure(kind, background="#c6d6e0", troughcolor=canvas, bordercolor=canvas,
+                            arrowcolor=muted, lightcolor=canvas, darkcolor=canvas)
+        style.configure("TNotebook", background="white", borderwidth=0)
+        style.configure("TNotebook.Tab", font=bold, background=canvas, padding=(12, 8))
+        style.map("TNotebook.Tab", background=[("selected", "#d4f3ec")], foreground=[("selected", accent)])
+        for widget in ("Toplevel", "Frame", "Label", "Checkbutton"):
+            root.option_add(f"*{widget}.background", "white")
+        for widget in ("Label", "Checkbutton", "Entry"):
+            root.option_add(f"*{widget}.foreground", ink)
+            root.option_add(f"*{widget}.font", normal)
+        for name, padding in (("Input.TEntry", 7), ("Form.TEntry", 3)):
+            style.configure(name, padding=padding, bordercolor="#bfceda",
+                            fieldbackground="white", lightcolor="white", darkcolor="white")
+            style.map(name, bordercolor=[("focus", accent)])
+        style.configure("Treeview", font=normal, rowheight=max(36, int(root.winfo_fpixels("26p"))),
+                        background="white", fieldbackground="white", foreground=ink, borderwidth=0, bordercolor="white", relief="flat")
+        style.configure("Treeview.Heading", font=(family, 9, "bold"), padding=(5, 9),
+                        background="#e8eff5", foreground="#405870", relief="flat")
+        style.map("Treeview", background=[("selected", "#245780")], foreground=[("selected", "white")])
+        style.configure("Run.Horizontal.TProgressbar", background=accent, troughcolor=line, borderwidth=0)
+
+        def label(parent, text, font=normal, color=ink):
+            return tk.Label(parent, text=text, font=font, bg=parent["bg"], fg=color, anchor="w", bd=0)
+
+        def button(parent, text, command, kind="Soft"):
+            return ttk.Button(parent, text=text, command=command, style=kind + ".TButton", width=0, cursor="hand2")
+
+        def panel():
+            frame = tk.Frame(root, bg="white", highlightbackground=line, highlightthickness=1)
+            frame.pack(fill="x", padx=20, pady=(14, 0))
+            return frame
+
+        header = tk.Frame(root, bg=navy, padx=20, pady=12)
+        header.pack(fill="x")
+        mark = tk.Canvas(header, width=36, height=34, bg=navy, highlightthickness=0)
+        mark.pack(side="left", padx=(0, 10))
+        for y, color in [(17, "#30b6ac"), (7, "#78ebd7")]:
+            mark.create_polygon(0, y, 23, y, 23, y-5, 35, y+5, 23, y+15, 23, y+10, 0, y+10,
+                                fill=color)
+        label(header, "RemesaPro", (family, 16, "bold"), "white").pack(side="left")
+        self.version_label = label(header, f"CIEE   /   v{APP_VERSION}", (family, 9), "#b0c9df")
+        self.version_label.pack(side="left", padx=16)
+        self.settings = button(header, "Configuración", self.open_sepa_config, "Nav")
+        self.settings.pack(side="right")
+        self.btn_update = button(header, "Buscar actualizaciones", self.check_updates_manual, "Nav")
+        self.btn_update.pack(side="right", padx=8)
+
+        inputs = panel()
+        self.folder_var = tk.StringVar(value=self.config.get("last_folder", ""))
+        self.db_var = tk.StringVar(value=self.config.get("last_db", ""))
+        self.sepa_date_var = tk.StringVar(value=datetime.now().strftime("%d/%m/%Y"))
+        self.input_controls = [self.settings, self.btn_update]
+        self.path_entries = []
+        for col, (title, var, action) in enumerate([
+            ("Carpeta de gastos · PDF y Excel", self.folder_var, self.select_folder),
+            ("Base de proveedores · Excel", self.db_var, self.select_db),
+            ("Fecha SEPA · dd/mm/aaaa", self.sepa_date_var, None),
+        ]):
+            inputs.columnconfigure(col, weight=int(action is not None))
+            field = tk.Frame(inputs, bg="white")
+            field.grid(row=0, column=col, sticky="ew", padx=(16, 0), pady=14)
+            label(field, title, (family, 9, "bold"), muted).pack(anchor="w", pady=(0, 6))
+            entry = ttk.Entry(field, textvariable=var, font=normal, style="Input.TEntry", width=10)
+            entry.pack(side="left", fill="x", expand=True)
+            self.input_controls.append(entry)
+            if action:
+                self.path_entries.append(entry)
+                var.trace_add("write", self._source_notice)
+                browse = button(field, "Elegir", action)
+                browse.pack(side="right", padx=(5, 0), before=entry)
+                self.input_controls.append(browse)
+                entry.xview_moveto(1)
+            else:
+                self.date_entry = entry
+        self.btn_process = button(inputs, "Analizar archivos", self.start_processing_thread, "Main")
+        self.btn_process.grid(row=0, column=3, sticky="s", padx=16, pady=14)
+        self.progress_var = tk.IntVar()
+        self.progressbar = ttk.Progressbar(inputs, variable=self.progress_var, style="Run.Horizontal.TProgressbar")
+        self.progressbar.grid(row=1, column=0, columnspan=4, sticky="ew")
+        self.progressbar.grid_remove()
+
+        self.source_note = tk.Label(inputs, bg="#fff8e6", fg="#835008", anchor="w", padx=15, pady=5,
+                                    text="Rutas modificadas. La tabla y las exportaciones siguen usando el análisis anterior.")
+        self.source_note.grid(row=2, column=0, columnspan=4, sticky="ew")
+        self.source_note.grid_remove()
+
+        footer = tk.Frame(root, bg="white", padx=20, pady=14)
+        footer.pack(side="bottom", fill="x")
+        self.total_label = label(footer, "", (family, 16, "bold"), accent)
+        self.total_label.pack(side="left")
+        self.count_label = label(footer, "", (family, 9), muted)
+        self.count_label.pack(side="left", padx=12)
+        self.btn_sepa = button(footer, "Generar SEPA XML", self.generate_sepa, "Main")
+        self.btn_sepa_preview = button(footer, "Vista previa XML", self.preview_sepa)
+        self.btn_save = button(footer, "Guardar Excel", self.save_results)
+        for btn in (self.btn_sepa, self.btn_sepa_preview, self.btn_save):
+            btn.pack(side="right", padx=(8, 0), before=self.count_label)
+
+        body = panel()
+        body.pack_configure(fill="both", expand=True, pady=14)
+        bar = tk.Frame(body, bg="white", padx=14, pady=12)
+        bar.pack(fill="x")
+        self.view = "all"
+        self.filters = {}
+        for key in ("all", "paid", "issues", "duplicates"):
+            btn = button(bar, "", lambda k=key: self._filter(k))
+            btn.pack(side="left", padx=(0, 5))
+            self.filters[key] = btn
+        self.search_var = tk.StringVar()
+        self.clear = button(bar, "Limpiar", self._reset_view)
+        self.clear.pack(side="right")
+        self.search_entry = ttk.Entry(bar, textvariable=self.search_var, width=12, font=normal, style="Input.TEntry")
+        self.search_entry.pack(side="right", fill="x", expand=True, padx=7)
+        label(bar, "Buscar", color=muted).pack(side="right", padx=(10, 0))
+        self.search_var.trace_add("write", lambda *_: self.refresh_table(persist=False))
+        root.bind("<Control-f>", self._focus_search)
+        if platform.system() == "Darwin":
+            root.bind("<Command-f>", self._focus_search)
+        self.search_entry.bind("<Escape>", lambda _: self._reset_view())
+        info = tk.Frame(body, bg="white", padx=14, pady=10)
+        info.pack(side="bottom", fill="x")
+        self.undo_button = button(info, "Deshacer", self.undo)
+        self.undo_button.pack(side="left", padx=(0, 12))
+        self.lbl_status = label(info, "", (family, 9), muted)
+        self.lbl_status.pack(side="left")
+        self.HINT_TEXT = "Doble clic para editar   ·   Ctrl+F para buscar   ·   Ctrl+Z para deshacer"
+        self.lbl_hint = label(info, self.HINT_TEXT, (family, 9), muted)
+        self.lbl_hint.pack(side="right")
+        tree_frame = ttk.Frame(body)
+        tree_frame.pack(fill="both", expand=True)
+        return tree_frame
+
+    def _source_notice(self, *_):
+        paths = (self.folder_var.get().strip(), self.db_var.get().strip())
+        if self.source and self.source != paths and self.current_results and not self.busy:
+            self.source_note.grid()
+        else:
+            self.source_note.grid_remove()
+
+    def _focus_search(self, event):
+        self._commit_edit()
+        self.search_entry.focus_set()
+        self.search_entry.selection_range(0, "end")
+        return "break"
+
+    def _filter(self, key):
+        self._commit_edit()
+        self.view = key
+        self.refresh_table(persist=False)
+
+    def _reset_view(self):
+        self._commit_edit()
+        self.view = "all"
+        self.search_var.set("")
 
     def _sort_table(self, col):
+        if self.busy:
+            return
+        self._commit_edit()
+        selected = {id(self.current_results[i]) for i in self._selected_indices()}
         col_key = {
             "archivo":    lambda r: r['FILENAME'].lower(),
             "nombre_db":  lambda r: r['NOMBRE'].lower(),
@@ -1388,10 +1616,6 @@ class RemesaApp:
             "importe":    lambda r: r['IMPORTE'],
             "concepto":   lambda r: clean_db_value(r.get('CONCEPTO_NORMA')).lower(),
             "estado":     lambda r: ("OK", "SIN IMPORTE", "AMBIGUO", "IBAN NO VÁLIDO", "ERROR").index(payment_issue(r)[0]),
-        }
-        col_labels = {
-            "archivo": "Archivo PDF", "nombre_db": "Nombre Detectado",
-            "iban": "IBAN", "importe": "Importe (€)", "concepto": "Concepto", "estado": "Estado",
         }
         if self._sort_col == col:
             self._sort_reverse = not self._sort_reverse
@@ -1401,11 +1625,14 @@ class RemesaApp:
 
         self.current_results.sort(key=col_key[col], reverse=self._sort_reverse)
 
-        for c, label in col_labels.items():
-            arrow = (" ▼" if self._sort_reverse else " ▲") if c == col else ""
-            self.tree.heading(c, text=label + arrow, command=lambda _c=c: self._sort_table(_c))
+        self._update_headings()
+        self.refresh_table(selected=[i for i, row in enumerate(self.current_results) if id(row) in selected])
 
-        self.refresh_table()
+    def _update_headings(self):
+        for c, label in zip(self.tree["columns"][1:], ("Archivo", "Proveedor", "IBAN", "Importe (€)", "Concepto", "Estado")):
+            arrow = (" ▼" if self._sort_reverse else " ▲") if c == self._sort_col else ""
+            self.tree.heading(c, text=label + arrow, anchor="e" if c == "importe" else "w",
+                              command=lambda key=c: self._sort_table(key))
 
     def _auto_check_updates(self):
         """Background check on startup — non-intrusive."""
@@ -1416,7 +1643,12 @@ class RemesaApp:
 
     def _prompt_update(self, new_ver, url, name):
         """Show update dialog."""
-        self.version_label.config(text=f"v{APP_VERSION} (nueva: v{new_ver})", foreground="red")
+        if not getattr(sys, "frozen", False):
+            messagebox.showinfo("Actualización disponible",
+                                f"Hay una versión publicada (v{new_ver}). Las actualizaciones automáticas "
+                                "solo se aplican al ejecutable instalado.", parent=self.root)
+            return
+        self.version_label.config(text=f"v{APP_VERSION} (nueva: v{new_ver})", foreground="#ffda91")
         resp = messagebox.askyesno(
             "Actualización disponible",
             f"Hay una nueva versión de RemesaPro (v{new_ver}).\n"
@@ -1469,7 +1701,7 @@ class RemesaApp:
 
     def _restart_after_update(self, new_ver):
         """Prompt user to restart the app after successful update."""
-        self.version_label.config(text=f"v{new_ver} ✓", foreground="green")
+        self.version_label.config(text=f"v{new_ver}", foreground="#78ebd7")
         resp = messagebox.askyesno(
             "Actualización completada",
             f"RemesaPro se ha actualizado a v{new_ver}.\n"
@@ -1502,8 +1734,6 @@ class RemesaApp:
             pass
 
     def save_session(self):
-        if not self.current_results:
-            return
         try:
             serializable = []
             for r in self.current_results:
@@ -1514,17 +1744,20 @@ class RemesaApp:
                 serializable.append(entry)
             session = {
                 'saved_at': datetime.now().strftime("%d/%m/%Y %H:%M"),
-                'folder': self.folder_var.get(),
-                'db': self.db_var.get(),
+                'folder': self.source[0] if self.source else self.folder_var.get(),
+                'db': self.source[1] if self.source else self.db_var.get(),
                 'results': serializable,
             }
-            with open(SESSION_FILE, 'w', encoding='utf-8') as f:
-                json.dump(session, f, ensure_ascii=False, indent=2)
-        except IOError:
-            pass
+            with tempfile.TemporaryDirectory(dir=os.path.abspath(os.path.dirname(SESSION_FILE))) as folder:
+                path = os.path.join(folder, "session.json")
+                with open(path, "w", encoding="utf-8") as f:
+                    json.dump(session, f, ensure_ascii=False, indent=2)
+                os.replace(path, SESSION_FILE)
+        except (OSError, ValueError, TypeError):
+            self.lbl_status.config(text="No se pudo guardar la sesión. Guarda una copia en Excel.")
 
     def load_session(self):
-        if not os.path.exists(SESSION_FILE):
+        if self.busy or self.current_results or not os.path.exists(SESSION_FILE):
             return
         try:
             with open(SESSION_FILE, 'r', encoding='utf-8') as f:
@@ -1556,25 +1789,33 @@ class RemesaApp:
         if db:
             self.db_var.set(db)
 
+        for entry in self.path_entries:
+            entry.xview_moveto(1)
+
         # Restore results (convert AMBIGUOUS_CANDIDATES back to list of tuples)
         for r in results:
             if r.get('AMBIGUOUS_CANDIDATES'):
                 r['AMBIGUOUS_CANDIDATES'] = [tuple(c) for c in r['AMBIGUOUS_CANDIDATES']]
         self.current_results = results
+        self.source = (folder, db)
 
         # Try to reload the DB so edits/additions still work
         if db and os.path.exists(db):
             self.loaded_db_df = load_database(db)
 
-        self.refresh_table()
+        self.refresh_table(persist=False)
 
     def select_folder(self):
-        f = filedialog.askdirectory(title="Selecciona Carpeta de PDFs", initialdir=self.config.get("last_folder", "."))
-        if f: self.folder_var.set(f)
+        f = filedialog.askdirectory(title="Selecciona la carpeta de gastos", initialdir=self.config.get("last_folder", "."))
+        if f:
+            self.folder_var.set(f)
+            self.path_entries[0].xview_moveto(1)
 
     def select_db(self):
         f = filedialog.askopenfilename(title="Selecciona Base de Datos", filetypes=[("Excel Files", "*.xlsx")], initialdir=os.path.dirname(self.config.get("last_db", ".")))
-        if f: self.db_var.set(f)
+        if f:
+            self.db_var.set(f)
+            self.path_entries[1].xview_moveto(1)
 
     def _show_context_menu(self, event):
         item_id = self.tree.identify_row(event.y)
@@ -1602,6 +1843,24 @@ class RemesaApp:
         else:
             EditDialog(self.root, result_item, self.loaded_db_df, self.on_edit_save)
 
+    def _snapshot(self):
+        # Los candidatos son de solo lectura y se sustituyen al resolver una fila.
+        return [r.copy() for r in self.current_results]
+
+    def undo(self, event=None):
+        """Restaura la última edición local, sin tocar el libro ni archivos exportados."""
+        if self.busy or self.undo_state is None:
+            return "break"
+        self._close_editor()
+        self.current_results, self.undo_state = self.undo_state, None
+        self._sort_col = None
+        self._update_headings()
+        self.tree.delete(*self.tree.get_children())
+        self._reset_view()
+        self.save_session()
+        self.lbl_status.config(text="Último cambio deshecho en la remesa")
+        return "break"
+
     def _delete_selected_row(self):
         indices = sorted(set(self._selected_indices()), reverse=True)
         if not indices:
@@ -1614,9 +1873,10 @@ class RemesaApp:
                         "\n\nNo se borrarán los archivos originales.")
         if not messagebox.askyesno("Eliminar registros", question, parent=self.root):
             return
+        self.undo_state = self._snapshot()
         for index in indices:
             del self.current_results[index]
-        self.refresh_table()
+        self.refresh_table(selected=[])
 
     def on_tree_double_click(self, event):
         item_id = self.tree.identify_row(event.y)
@@ -1643,6 +1903,7 @@ class RemesaApp:
         candidates = result_item['AMBIGUOUS_CANDIDATES']
         
         def on_select(name, iban):
+            self.undo_state = self._snapshot()
             # Update the result item
             result_item['NOMBRE'] = name
             result_item['IBAN'] = iban
@@ -1650,7 +1911,8 @@ class RemesaApp:
             
             # Also update concept from DB
             if self.loaded_db_df is not None:
-                match = self.loaded_db_df[self.loaded_db_df['NOMBRE'] == name]
+                match = self.loaded_db_df[(self.loaded_db_df["NOMBRE"] == name) &
+                                          (self.loaded_db_df["IBAN"].map(normalize_iban) == normalize_iban(iban))]
                 if not match.empty:
                     db_concept = clean_db_value(match.iloc[0].get('CONCEPTO_NORMA'))
                     if db_concept:
@@ -1666,7 +1928,10 @@ class RemesaApp:
         
         AmbiguityResolverDialog(self.root, candidates, on_select, on_manual_edit)
 
-    def on_edit_save(self, updated_item, add_to_db):
+    def on_edit_save(self, original, updated_item, add_to_db):
+        if original != updated_item:
+            self.undo_state = self._snapshot()
+            original.update(updated_item)
         if add_to_db and self.loaded_db_df is not None:
             self.save_new_db_entry(updated_item['NOMBRE'], updated_item['IBAN'])
 
@@ -1706,23 +1971,21 @@ class RemesaApp:
             "¿Guardarlo igualmente en la base de datos?",
             parent=self.root):
             return
+        existing = find_db_row(self.loaded_db_df, name)
+        previous = None if existing is None else clean_db_value(existing.get("IBAN"))
+        if previous is not None:
+            if normalize_iban(previous) == normalize_iban(iban):
+                return
+            if not messagebox.askyesno("Cambiar cuenta del proveedor",
+                                       f"¿Cambiar el IBAN de {name} en la base de proveedores?\n\n"
+                                       f"Actual: {previous}\nNuevo: {iban}", parent=self.root):
+                return
         try:
-            # Add to memory DF
-            new_row = {"NOMBRE": name, "IBAN": iban, "CONCEPTO_NORMA": "Añadido Manualmente"}
-            self.loaded_db_df = pd.concat([self.loaded_db_df, pd.DataFrame([new_row])], ignore_index=True)
-            
-            # Save to File
-            db_path = self.db_var.get()
-            try:
-                self.loaded_db_df.to_excel(db_path, index=False)
-                messagebox.showinfo("Base de Datos", f"Se ha añadido '{name}' a la base de datos.")
-            except PermissionError:
-                messagebox.showwarning("Aviso", "No se pudo guardar en el Excel de Base de Datos porque está abierto. Se ha actualizado en memoria para esta sesión, pero no se guardará en el disco.")
-            except Exception as e:
-                messagebox.showerror("Error DB", f"Error al guardar en BD: {e}")
-
-        except Exception as e:
-            print(f"Error saving DB entry: {e}")
+            path = self.source[1] if self.source else self.db_var.get()
+            self.loaded_db_df = save_provider_changes(path, [(name, "IBAN", previous, iban)])
+            messagebox.showinfo("Base de proveedores", f"Se ha guardado «{name}».")
+        except Exception as exc:
+            messagebox.showerror("No se pudo guardar el proveedor", str(exc), parent=self.root)
 
     # ── Conceptos escritos a mano → base de datos ────────────────────────
     def _pending_concept_updates(self):
@@ -1736,7 +1999,7 @@ class RemesaApp:
 
         updates = {}
         for r in self.current_results:
-            if r.get('CONCEPTO_ORIGEN') != CONCEPT_MANUAL:
+            if not is_payable(r) or r.get('CONCEPTO_ORIGEN') != CONCEPT_MANUAL:
                 continue
             concepto = clean_db_value(r.get('CONCEPTO_NORMA'))
             nombre = clean_db_value(r.get('NOMBRE'))
@@ -1767,17 +2030,10 @@ class RemesaApp:
 
     def _write_concepts_to_db(self, updates):
         """Escribe CONCEPTO_NORMA en el Excel de la BD. Devuelve True si se guardó."""
-        df = self.loaded_db_df
-        if 'CONCEPTO_NORMA' not in df.columns:
-            df['CONCEPTO_NORMA'] = ""
-
-        nombres = df['NOMBRE'].map(lambda n: normalize_text(clean_db_value(n)))
-        for nombre, concepto, _actual in updates:
-            df.loc[nombres == normalize_text(nombre), 'CONCEPTO_NORMA'] = concepto
-
-        db_path = self.db_var.get()
+        db_path = self.source[1] if self.source else self.db_var.get()
         try:
-            df.to_excel(db_path, index=False)
+            changes = [(name, "CONCEPTO_NORMA", old, new) for name, new, old in updates]
+            self.loaded_db_df = save_provider_changes(db_path, changes)
             return True
         except PermissionError:
             messagebox.showwarning(
@@ -1804,126 +2060,156 @@ class RemesaApp:
         for r in self.current_results:
             if normalize_text(clean_db_value(r.get('NOMBRE'))) in guardados:
                 r['CONCEPTO_ORIGEN'] = CONCEPT_FROM_DB
+        self.save_session()
         self.lbl_status.config(text=f"{len(updates)} concepto(s) guardado(s) en la base de datos.")
 
     def start_processing_thread(self):
-        self.btn_process.config(state="disabled")
-        self.btn_save.config(state="disabled")
-        self.btn_sepa.config(state="disabled")
-        self.lbl_status.config(text="Procesando...")
-        self.tree.delete(*self.tree.get_children())
-        self.current_results = []
-        
-        t = threading.Thread(target=self.run_process)
-        t.start()
+        if self.busy or self._commit_edit() is False:
+            return
+        folder, db = self.folder_var.get().strip(), self.db_var.get().strip()
+        if not os.path.isdir(folder):
+            messagebox.showerror("Carpeta de gastos", "Elige una carpeta válida con archivos PDF o Excel.")
+            return
+        if not os.path.isfile(db):
+            messagebox.showerror("Base de proveedores", "Elige un archivo Excel válido.")
+            return
+        if self.current_results and not messagebox.askyesno(
+                "Nuevo análisis", "Si el análisis encuentra archivos, sustituirá la remesa actual "
+                "y sus cambios manuales. ¿Continuar?", parent=self.root):
+            return
+        self.busy = True
+        self.cancelled = threading.Event()
+        self.btn_process.config(text="Cancelar análisis", command=self._cancel_analysis)
+        self.progressbar.grid()
+        self.progress_var.set(0)
+        self.refresh_table(persist=False)
+        self.events = queue.SimpleQueue()
+        threading.Thread(target=self.run_process, args=(folder, db, self.config.copy()), daemon=True).start()
+        self.root.after(50, self._poll_analysis)
 
-    def _update_progress(self, current, total):
-        pct = int(current / total * 100) if total else 0
-        self.progress_var.set(pct)
-        self.lbl_status.config(text=f"Procesando... {current}/{total}")
+    def _cancel_analysis(self):
+        self.cancelled.set()
+        self.btn_process.config(state="disabled", text="Cancelando…")
+        self.empty_detail.config(text="Terminando la lectura del archivo actual…")
 
-    def run_process(self):
+    def run_process(self, folder, db, config):
+        """El hilo de lectura no accede a Tk ni modifica la remesa activa."""
         try:
-            folder = self.folder_var.get()
-            db_file = self.db_var.get()
+            database = read_database(db)
 
-            if not folder or not os.path.isdir(folder):
-                messagebox.showerror("Error", "Carpeta inválida.")
+            def progress(current, total):
+                if self.cancelled.is_set():
+                    raise InterruptedError
+                self.events.put(("progress", (current, total)))
+            rows = generate_remesa_data(folder, database, progress, config, db_path=db)
+            self.events.put(("done", (folder, db, database, rows)))
+        except Exception as error:
+            self.events.put(("error", str(error)))
+
+    def _poll_analysis(self):
+        while not self.events.empty():
+            kind, data = self.events.get()
+            if kind == "progress":
+                current, total = data
+                self.progress_var.set(int(current * 100 / total))
+                self.lbl_status.config(text=f"Analizando {current} de {total} archivos")
+                continue
+            self.busy = False
+            self.btn_process.config(text="Analizar archivos", state="normal", command=self.start_processing_thread)
+            self.progressbar.grid_remove()
+            if self.cancelled.is_set():
+                self.refresh_table(persist=False)
+                self.lbl_status.config(text="Análisis cancelado")
                 return
-
-            if not db_file or not os.path.exists(db_file):
-                messagebox.showerror("Error", "Base inválida.")
+            if kind == "error" or not data[3]:
+                self.refresh_table(persist=False)
+                if kind == "error":
+                    messagebox.showerror("No se pudo analizar", data, parent=self.root)
+                else:
+                    messagebox.showinfo("Carpeta vacía", "No se encontraron notas de gasto PDF o Excel.", parent=self.root)
                 return
+            folder, db, self.loaded_db_df, self.current_results = data
+            self.source = (folder, db)
+            self.undo_state = None
+            self._provider_clipboard = None
+            self.tree.delete(*self.tree.get_children())
+            self._sort_col = None
+            self._update_headings()
+            self._reset_view()
+            self.save_config()
+            self.save_session()
+            self._warn_invalid_db_ibans()
+            return
+        self.root.after(50, self._poll_analysis)
 
-            self.loaded_db_df = load_database(db_file)
-            if self.loaded_db_df is None:
-                messagebox.showerror("Error", "Error cargando BD.")
-                return
-            self.root.after(0, self._warn_invalid_db_ibans)
-
-            def progress_cb(current, total):
-                self.root.after(0, lambda c=current, t=total: self._update_progress(c, t))
-
-            self.current_results = generate_remesa_data(folder, self.loaded_db_df, progress_cb,
-                                                        config=self.config)
-            self.root.after(0, self.refresh_table)
-
-        except Exception as e:
-            self.root.after(0, lambda err=e: messagebox.showerror("Error", f"Error al procesar: {err}"))
-        finally:
-            self.root.after(0, lambda: self.progress_var.set(0))
-            self.root.after(0, lambda: self.btn_process.config(state="normal"))
-
-    def refresh_table(self, persist=True):
-        previous_selection = self._selected_indices()
+    def refresh_table(self, persist=True, selected=None):
+        previous_selection = self._selected_indices() if selected is None else selected
         self._close_editor()
         self.tree.delete(*self.tree.get_children())
         self._item_by_index = {}
-        if not self.current_results:
-            self.lbl_status.config(text="Sin resultados.")
-            return
-
-        filter_problems = self.filter_var.get()
+        self.lbl_hint.config(text=self.HINT_TEXT, foreground="#50677e")
+        rows = [] if self.busy else self.current_results
+        duplicates = {id(r) for _, group in find_duplicate_payments(rows) for r in group}
         search = normalize_text(self.search_var.get())
-        visible_count = 0
-        problem_count = 0
-
-        for idx, r in enumerate(self.current_results):
-            status_text, tag, is_problem, _reason = payment_issue(r)
-            if is_problem:
-                problem_count += 1
-            
-            # Skip OK entries if filter is active
-            if filter_problems and not is_problem:
+        paid = []
+        for idx, r in enumerate(rows):
+            status, tag, problem, _ = payment_issue(r)
+            duplicate = id(r) in duplicates
+            if not problem:
+                paid.append(r)
+            if ((self.view == "issues" and not problem) or
+                    (self.view == "paid" and problem) or
+                    (self.view == "duplicates" and not duplicate)):
                 continue
-
-            # Caja de búsqueda: archivo, proveedor, IBAN, concepto o importe
+            if duplicate:
+                status, tag = "POSIBLE DUPLICADO", "warn"
+            amount = format_euros(r["IMPORTE"])
+            values = (r["FILENAME"], r["NOMBRE"], r["IBAN"], amount, r.get("CONCEPTO_NORMA", ""), status)
             if search:
-                haystack = normalize_text(" ".join([
-                    r['FILENAME'], r['NOMBRE'], r['IBAN'],
-                    str(r.get('CONCEPTO_NORMA', '')), f"{r['IMPORTE']:.2f}",
-                ]))
-                if search not in haystack:
+                haystack = normalize_text(" ".join(map(str, values)))
+                if (search not in haystack and search not in f"{r['IMPORTE']:.2f}"
+                        and search not in amount.replace(".", "")
+                        and search.replace(" ", "") not in normalize_text(r["IBAN"]).replace(" ", "")):
                     continue
-            
-            display_name = r['NOMBRE']
-            if display_name.startswith("AMBIGUO:") or display_name.startswith("REVISAR:"):
-                pass
+            if tag == "ok" and len(self._item_by_index) % 2:
+                tag = "stripe"
+            self._item_by_index[idx] = self.tree.insert("", "end", values=(idx, *values), tags=(tag,))
 
-            # Include actual index as first (hidden) value
-            item_id = self.tree.insert("", "end", values=(
-                idx,  # Hidden index for proper mapping
-                r['FILENAME'],
-                display_name,
-                r['IBAN'],
-                f"{r['IMPORTE']:.2f}",
-                r.get('CONCEPTO_NORMA', ''),
-                status_text
-            ), tags=(tag,))
-            self._item_by_index[idx] = item_id
-            visible_count += 1
-
-        # Mantener seleccionadas las mismas filas tras redibujar
+        self._source_notice()
+        self.duplicate_ids = duplicates
         self._select_indices(previous_selection)
-        
-        self.btn_save.config(state="normal")
-        self.btn_sepa.config(state="normal")
-        self.btn_sepa_preview.config(state="normal")
-
-        total_amount = sum(r['IMPORTE'] for r in self.current_results)
-        total_str = f"{total_amount:,.2f}".replace(",", "X").replace(".", ",").replace("X", ".")
-
-        # Update status with counts
-        if search:
-            self.lbl_status.config(
-                text=f"Buscando '{self.search_var.get()}': {visible_count} de {len(self.current_results)} registros.")
-        elif filter_problems:
-            self.lbl_status.config(text=f"Mostrando {visible_count} problemas de {len(self.current_results)} archivos.")
+        for key, title, count in [
+            ("all", "Todos", len(rows)), ("paid", "En SEPA", len(paid)),
+            ("issues", "Incidencias", len(rows) - len(paid)),
+            ("duplicates", "Duplicados", len(duplicates)),
+        ]:
+            self.filters[key].configure(text=f"{title}  {count}",
+                                        style="Active.TButton" if self.view == key else "Soft.TButton")
+        for control in [*self.input_controls, *self.filters.values(), self.search_entry, self.clear]:
+            control.configure(state="disabled" if self.busy else "normal")
+        self.undo_button.configure(state="normal" if not self.busy and self.undo_state is not None else "disabled")
+        self.btn_save.configure(state="normal" if rows else "disabled")
+        for btn in (self.btn_sepa, self.btn_sepa_preview):
+            btn.configure(state="normal" if paid else "disabled")
+        self.total_label.config(text=f"{format_euros(payment_total(paid))} €")
+        self.count_label.config(text=f"Total SEPA  ·  {len(paid)} transferencia{'s' if len(paid) != 1 else ''}")
+        visible = len(self._item_by_index)
+        status = f"{visible} de {len(rows)} registros"
+        if visible < len(rows):
+            status += "   ·   El filtro no limita la exportación"
+        self.lbl_status.config(text="Analizando archivos…" if self.busy else status)
+        if visible:
+            self.empty.place_forget()
         else:
-            ok_count = len(self.current_results) - problem_count
-            self.lbl_status.config(text=f"Procesados {len(self.current_results)} archivos · ✅ {ok_count} | ⚠️ {problem_count} | Total: {total_str} €")
-        
-        if persist:
+            title, detail = ("Sin coincidencias", "Pulsa Limpiar para mostrar todos los registros.")
+            if not rows:
+                title, detail = ("Prepara tu remesa", "Elige la carpeta de gastos y la base de proveedores. Después, pulsa Analizar archivos.")
+            if self.busy:
+                title, detail = ("Analizando archivos…", "Estamos comprobando proveedores, cuentas e importes.")
+            self.empty_title.config(text=title)
+            self.empty_detail.config(text=detail)
+            self.empty.place(relx=.5, rely=.59, anchor="center")
+        if persist and not self.busy:
             self.save_config()
             self.save_session()
 
@@ -1977,10 +2263,13 @@ class RemesaApp:
         indices = self._selected_indices()
         if len(indices) == 1:
             _status, _tag, is_problem, reason = payment_issue(self.current_results[indices[0]])
-            if is_problem and reason:
-                self.lbl_hint.config(text="⚠️  " + reason[0].upper() + reason[1:], foreground="#c0392b")
+            if id(self.current_results[indices[0]]) in self.duplicate_ids:
+                self.lbl_hint.config(text="Mismo IBAN e importe. Cada fila se pagará por separado.", foreground="#835008")
                 return
-        self.lbl_hint.config(text=self.HINT_TEXT, foreground="gray")
+            if is_problem and reason:
+                self.lbl_hint.config(text=reason[0].upper() + reason[1:], foreground="#c0392b")
+                return
+        self.lbl_hint.config(text=self.HINT_TEXT, foreground="#50677e")
 
     def _on_tree_click(self, event):
         """Recuerda la columna pulsada para copiar/pegar y editar con F2."""
@@ -2002,9 +2291,7 @@ class RemesaApp:
         row = find_db_row(self.loaded_db_df, name)
         if row is None:
             return False
-        iban = clean_db_value(row.get('IBAN'))
-        if iban:
-            record['IBAN'] = iban
+        record["IBAN"] = clean_db_value(row.get("IBAN"))
         concepto = clean_db_value(row.get('CONCEPTO_NORMA'))
         if concepto:
             record['CONCEPTO_NORMA'] = concepto
@@ -2033,6 +2320,11 @@ class RemesaApp:
         if column_name == "nombre_db":
             if not value or value == record['NOMBRE']:
                 return False
+            if normalize_text(value) != normalize_text(record["NOMBRE"]):
+                record["IBAN"] = ""
+                if record.get("CONCEPTO_ORIGEN") == CONCEPT_FROM_DB:
+                    record["CONCEPTO_NORMA"] = build_default_concept(record["FILENAME"], self.config)
+                    record["CONCEPTO_ORIGEN"] = CONCEPT_AUTO
             record['NOMBRE'] = value
             record['AMBIGUOUS_CANDIDATES'] = None
             self._fill_from_db(record, value)
@@ -2043,11 +2335,13 @@ class RemesaApp:
             if iban == record['IBAN']:
                 return False
             record['IBAN'] = iban
+            if iban != "AMBIGUO":
+                record["AMBIGUOUS_CANDIDATES"] = None
             return True
 
         if column_name == "importe":
             try:
-                amount = parse_amount(value)
+                amount = manual_amount(value)
             except (ValueError, TypeError):
                 self.lbl_status.config(text=f"Importe no válido: {value}")
                 return False
@@ -2141,7 +2435,15 @@ class RemesaApp:
             column_name = self._editor_column
             index = self._editor_index
             self._close_editor()
-            self._apply_cell_value(index, column_name, value)
+            if column_name == "importe":
+                try:
+                    manual_amount(value)
+                except ValueError as exc:
+                    messagebox.showerror("Importe no válido", f"{exc} Se mantiene el importe anterior.", parent=self.root)
+                    return False
+            before = self._snapshot()
+            if self._apply_cell_value(index, column_name, value):
+                self.undo_state = before
             self.refresh_table()
             self._select_indices([index])
             if move:
@@ -2218,6 +2520,7 @@ class RemesaApp:
         columns = list(self.tree["columns"])
         start = columns.index(self._focus_column if self._focus_column in self.EDITABLE_COLUMNS else "nombre_db")
 
+        before = self._snapshot()
         changed = 0
         for line, item in zip(lines, targets):
             index = self._row_index(item)
@@ -2228,9 +2531,17 @@ class RemesaApp:
                 if position >= len(columns):
                     break
                 column_name = columns[position]
+                if column_name == "importe":
+                    try:
+                        manual_amount(cell)
+                    except ValueError as exc:
+                        self.current_results = before
+                        messagebox.showerror("No se ha pegado ningún cambio", str(exc), parent=self.root)
+                        return "break"
                 if column_name in self.EDITABLE_COLUMNS and self._apply_cell_value(index, column_name, cell):
                     changed += 1
         if changed:
+            self.undo_state = before
             indices = [self._row_index(i) for i in targets]
             self.refresh_table()
             self._select_indices([i for i in indices if i is not None])
@@ -2285,6 +2596,7 @@ class RemesaApp:
         indices = self._selected_indices()
         if not indices:
             return "break"
+        self.undo_state = self._snapshot()
         for index in indices:
             record = self.current_results[index]
             record['NOMBRE'] = provider['NOMBRE']
@@ -2299,11 +2611,12 @@ class RemesaApp:
         return "break"
 
     def save_results(self):
-        if not self.current_results: return
+        if self.busy or self._commit_edit() is False or not self.current_results:
+            return
         try:
             output_file = save_to_excel(self.current_results, TEMPLATE_FILE, OUTPUT_PREFIX)
             if output_file:
-                messagebox.showinfo("Éxito", f"Guardado:\n{output_file}")
+                messagebox.showinfo("Excel guardado", f"Guardado:\n{os.path.abspath(output_file)}")
         except Exception as e:
             messagebox.showerror("Error", str(e))
 
@@ -2316,7 +2629,7 @@ class RemesaApp:
             "Datos del ordenante incompletos",
             "No se puede generar el fichero SEPA porque los datos de la empresa "
             "no son correctos:\n\n• " + "\n• ".join(errors) +
-            "\n\nRevísalos en «⚙ Configuración».",
+            "\n\nRevísalos en «Configuración».",
             parent=self.root)
         self.open_sepa_config()
         return False
@@ -2349,8 +2662,7 @@ class RemesaApp:
         if not duplicates:
             return True
         detail = "\n".join(
-            f"• {rows[0]['NOMBRE']} — {amount:,.2f} € x{len(rows)} ({', '.join(r['FILENAME'] for r in rows)})"
-            .replace(",", "X").replace(".", ",").replace("X", ".")
+            f"• {rows[0]['NOMBRE']} — {format_euros(amount)} € × {len(rows)} ({', '.join(r['FILENAME'] for r in rows)})"
             for (_iban, amount), rows in duplicates[:8]
         )
         return messagebox.askyesno(
@@ -2362,22 +2674,29 @@ class RemesaApp:
     def _sepa_checks_ok(self):
         return self._check_sepa_config() and self._confirm_excluded_rows() and self._confirm_duplicates()
 
-    def generate_sepa(self):
-        if not self.current_results: return
+    def _execution_date(self):
+        try:
+            return datetime.strptime(self.sepa_date_var.get().strip(), "%d/%m/%Y").date().isoformat()
+        except ValueError:
+            messagebox.showerror("Fecha SEPA no válida", "Introduce una fecha válida en formato dd/mm/aaaa.",
+                                 parent=self.root)
+            self.date_entry.focus_set()
+            self.date_entry.selection_range(0, "end")
+            return None
 
-        if not self._sepa_checks_ok():
+    def generate_sepa(self):
+        if self.busy or self._commit_edit() is False or not self.current_results:
+            return
+
+        exec_date = self._execution_date()
+        if not exec_date or not self._sepa_checks_ok():
             return
 
         try:
-            exec_date_str = self.sepa_date_var.get().strip()
-            try:
-                exec_date = datetime.strptime(exec_date_str, "%d/%m/%Y").strftime("%Y-%m-%d")
-            except ValueError:
-                exec_date = datetime.now().strftime("%Y-%m-%d")
             output_file = generate_sepa_xml(self.current_results, self.config, exec_date=exec_date)
             if output_file:
                 paid = [r for r in self.current_results if is_payable(r)]
-                total = f"{sum(r['IMPORTE'] for r in paid):,.2f}".replace(",", "X").replace(".", ",").replace("X", ".")
+                total = format_euros(payment_total(paid))
                 messagebox.showinfo("SEPA XML Generado",
                     f"Archivo SEPA generado correctamente:\n{os.path.abspath(output_file)}\n\n"
                     f"Transferencias: {len(paid)}\n"
@@ -2392,34 +2711,16 @@ class RemesaApp:
             messagebox.showerror("Error SEPA", f"Error generando XML: {e}")
 
     def preview_sepa(self):
-        if not self.current_results:
+        if self.busy or self._commit_edit() is False or not self.current_results:
             return
-        if not self._check_sepa_config():
+        exec_date = self._execution_date()
+        if not exec_date or not self._check_sepa_config():
             return
         try:
-            exec_date_str = self.sepa_date_var.get().strip()
-            try:
-                exec_date = datetime.strptime(exec_date_str, "%d/%m/%Y").strftime("%Y-%m-%d")
-            except ValueError:
-                exec_date = datetime.now().strftime("%Y-%m-%d")
-
-            import tempfile, os as _os
-            with tempfile.NamedTemporaryFile(suffix=".xml", delete=False, mode='w') as tmp:
-                tmp_path = tmp.name
-
-            output_path = generate_sepa_xml(self.current_results, self.config,
-                                            output_path=tmp_path, exec_date=exec_date)
-            if not output_path:
+            xml_content = build_sepa_xml(self.current_results, self.config, exec_date)
+            if not xml_content:
                 messagebox.showwarning("Aviso", "No hay transacciones válidas para previsualizar.")
                 return
-
-            with open(tmp_path, 'r', encoding='utf-8') as f:
-                xml_content = f.read()
-            try:
-                _os.remove(tmp_path)
-            except OSError:
-                pass
-
             SepaPreviewDialog(self.root, xml_content)
 
         except SepaConfigError as e:
@@ -2443,55 +2744,34 @@ def _validate_db_schema(df):
     """Returns missing required columns, or empty set if schema is valid."""
     return REQUIRED_DB_COLUMNS - set(df.columns)
 
-def load_database(db_path):
+def read_database(db_path):
     try:
-        df = pd.read_excel(db_path, engine='openpyxl')
-        df.columns = [c.strip() for c in df.columns]
-        missing = _validate_db_schema(df)
-        if missing:
-            messagebox.showerror(
-                "Error en Base de Datos",
-                f"La base de datos no tiene las columnas requeridas: {', '.join(sorted(missing))}\n\n"
-                f"Columnas encontradas: {', '.join(df.columns.tolist())}"
-            )
-            return None
-        return df
+        df = pd.read_excel(db_path, engine="openpyxl")
     except PermissionError:
         import shutil
-        import time
-        temp_path = db_path + f".temp_{int(time.time())}.xlsx"
-        try:
-            print(f"Archivo bloqueado. Copiando...")
-            shutil.copy2(db_path, temp_path)
-            if os.path.exists(temp_path):
-                df = pd.read_excel(temp_path, engine='openpyxl')
-                df.columns = [c.strip() for c in df.columns]
-                missing = _validate_db_schema(df)
-                if missing:
-                    messagebox.showerror(
-                        "Error en Base de Datos",
-                        f"Columnas requeridas no encontradas: {', '.join(sorted(missing))}"
-                    )
-                    return None
-                return df
-            return None
-        except Exception:
-            return None
-        finally:
-            try:
-                if os.path.exists(temp_path):
-                    os.remove(temp_path)
-            except OSError:
-                pass
-    except Exception:
+        with tempfile.TemporaryDirectory() as directory:
+            copy = shutil.copyfile(db_path, os.path.join(directory, "proveedores.xlsx"))
+            df = pd.read_excel(copy, engine="openpyxl")
+    df.columns = [str(c).strip() for c in df.columns]
+    missing = _validate_db_schema(df)
+    if missing:
+        raise ValueError("Faltan columnas en la base de proveedores: " + ", ".join(sorted(missing)))
+    return df
+
+
+def load_database(db_path):
+    try:
+        return read_database(db_path)
+    except Exception as exc:
+        messagebox.showerror("Error en la base de proveedores", str(exc))
         return None
+
 
 def extract_info_from_excel(xlsx_path, db_df):
     """Extract provider name and total amount from Excel expense report template.
     Template structure: Name in C2, Grand Total in J56 ('Cantidad total' label in H56).
     """
     try:
-        import openpyxl
         wb = openpyxl.load_workbook(xlsx_path, data_only=True)
         ws = wb.active
 
@@ -2633,14 +2913,14 @@ def find_best_match(name_from_file, db_names, db_df=None, pdf_text=""):
                 top1_score, top1_name = scored_candidates[0]
                 top2_score, top2_name = scored_candidates[1]
                 
-                if top1_score > 0.9 or (top1_score - top2_score > 0.15):
+                if (top1_score > 0.9 and top1_score > top2_score) or top1_score - top2_score > 0.15:
                     final_name = top1_name
                     status = "OK"
                 else:
                     ambiguous_set = [n for s, n in scored_candidates if top1_score - s < 0.05]
                     
                     if db_df is not None:
-                        ibans = db_df[db_df['NOMBRE'].isin(ambiguous_set)]['IBAN'].unique()
+                        ibans = db_df[db_df['NOMBRE'].isin(ambiguous_set)]['IBAN'].map(normalize_iban).unique()
                         if len(ibans) == 1:
                             final_name = top1_name
                             status = "OK"
@@ -2662,10 +2942,16 @@ def find_best_match(name_from_file, db_names, db_df=None, pdf_text=""):
                      break
         return final_name, status, ambiguous_candidates
 
-def generate_remesa_data(folder_path, db_df, progress_callback=None, config=None):
+def generate_remesa_data(folder_path, db_df, progress_callback=None, config=None, db_path=None):
     results = []
-    files = [f for f in os.listdir(folder_path)
-             if f.lower().endswith('.pdf') or f.lower().endswith('.xlsx')]
+    excluded = {TEMPLATE_FILE.casefold(), DEFAULT_DB_FILE.casefold()}
+    files = sorted(
+        entry.name for entry in os.scandir(folder_path)
+        if entry.is_file() and entry.name.lower().endswith((".pdf", ".xlsx"))
+        and entry.name.casefold() not in excluded
+        and not entry.name.casefold().startswith(("~$", OUTPUT_PREFIX.casefold()))
+        and not (db_path and os.path.samefile(entry.path, db_path))
+    )
     if 'NOMBRE' not in db_df.columns: return []
 
     total = len(files)
@@ -2683,6 +2969,9 @@ def generate_remesa_data(folder_path, db_df, progress_callback=None, config=None
         concept_origin = CONCEPT_AUTO
         candidates_list = None
         
+        if status == "OK_TEXT" and find_db_row(db_df, extracted_name) is None:
+            status = "AMBIGUO"
+            ambiguous_candidates = [n for n in db_df["NOMBRE"] if normalize_text(n) == normalize_text(extracted_name)]
         if status.startswith("OK"):
             row = db_df[db_df['NOMBRE'] == extracted_name].iloc[0]
             # clean_db_value evita que un NaN de pandas acabe como "nan" en el banco
@@ -2695,8 +2984,9 @@ def generate_remesa_data(folder_path, db_df, progress_callback=None, config=None
             extracted_name = "REVISAR: " + extracted_name
             iban = "AMBIGUO"
             if ambiguous_candidates:
-                candidates_list = [(name, db_df[db_df['NOMBRE'] == name].iloc[0]['IBAN']) 
-                                   for name in ambiguous_candidates if not db_df[db_df['NOMBRE'] == name].empty]
+                choices = db_df.loc[db_df["NOMBRE"].isin(ambiguous_candidates), ["NOMBRE", "IBAN"]]
+                candidates_list = [(name, clean_db_value(iban)) for name, iban in
+                                   choices.drop_duplicates().itertuples(index=False, name=None)]
         else:
             extracted_name = extracted_name or f"NO NAME ({filename})"
             iban = "NO ENCONTRADO"
@@ -2714,51 +3004,42 @@ def generate_remesa_data(folder_path, db_df, progress_callback=None, config=None
     return results
 
 def save_to_excel(results, template_path, output_prefix):
-    if not results: return None
-    df_out = pd.DataFrame(results)
-    save_cols = ['NOMBRE', 'IBAN', 'IMPORTE', 'CONCEPTO_NORMA']
-    
-    try:
-        template_cols = save_cols
-        if os.path.exists(template_path):
-             try:
-                 tdf = pd.read_excel(template_path, engine='openpyxl')
-                 template_cols = tdf.columns
-             except PermissionError: pass
-        
-        final_df = pd.DataFrame(columns=template_cols)
-        for c in final_df.columns:
-            if c in df_out.columns: final_df[c] = df_out[c]
-            
-        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        output_file = f"{output_prefix}{timestamp}.xlsx"
-        
-        with pd.ExcelWriter(output_file, engine='openpyxl') as writer:
-            final_df.to_excel(writer, index=False, sheet_name='Remesa')
-            ws = writer.sheets['Remesa']
-            
-            red_fill = PatternFill(start_color="FFCCCC", end_color="FFCCCC", fill_type="solid")
-            yellow_fill = PatternFill(start_color="FFFFCC", end_color="FFFFCC", fill_type="solid")
-            
-            iban_idx = None
-            for idx, col in enumerate(final_df.columns):
-                if col == 'IBAN': iban_idx = idx + 1
-            
-            for row in range(2, ws.max_row + 1):
-                if iban_idx:
-                    cell = ws.cell(row=row, column=iban_idx)
-                    val = str(cell.value).strip().upper()
-                    if "NO ENCONTRADO" in val: cell.fill = red_fill
-                    elif "AMBIGUO" in val: cell.fill = yellow_fill
-            
-            for col in ws.columns:
-                mx = max(len(str(c.value or "")) for c in col)
-                ws.column_dimensions[get_column_letter(col[0].column)].width = mx + 2
-                
-        return output_file
-    except Exception as e:
-        print(f"Error: {e}")
+    if not results:
         return None
+    columns = ["NOMBRE", "IBAN", "IMPORTE", "CONCEPTO_NORMA"]
+    if os.path.exists(template_path):
+        columns = pd.read_excel(template_path, engine="openpyxl", nrows=0).columns.tolist()
+        missing = {"NOMBRE", "IBAN", "IMPORTE"} - set(columns)
+        if missing:
+            raise ValueError("Faltan columnas en la plantilla: " + ", ".join(sorted(missing)))
+    output_file = f"{output_prefix}{datetime.now():%Y%m%d_%H%M%S_%f}.xlsx"
+    workbook = openpyxl.Workbook()
+    sheet = workbook.active
+    sheet.title = "Remesa"
+    sheet.freeze_panes = "A2"
+    sheet.append(columns)
+    for cell in sheet[1]:
+        cell.font = Font(bold=True, color="FFFFFF")
+        cell.fill = PatternFill("solid", fgColor="112940")
+    fills = {tag: PatternFill("solid", fgColor=color)
+             for tag, color in [("ok", "E4F6F1"), ("warn", "FFF1C7"), ("error", "FFE2DE")]}
+    duplicates = {id(r) for _, group in find_duplicate_payments(results) for r in group}
+    for i, record in enumerate(results, 2):
+        tag = "warn" if id(record) in duplicates else payment_issue(record)[1]
+        for j, key in enumerate(columns, 1):
+            value = record.get(key) if key in ("NOMBRE", "IBAN", "IMPORTE", "CONCEPTO_NORMA") else None
+            cell = sheet.cell(i, j, value)
+            if isinstance(value, str):
+                cell.data_type = "s"
+            if key == "IMPORTE":
+                cell.number_format = "#,##0.00"
+            cell.fill = fills[tag]
+    for col in sheet.columns:
+        width = max(len(str(cell.value or "")) for cell in col)
+        sheet.column_dimensions[col[0].column_letter].width = min(90, width + 4)
+    workbook.save(output_file)
+    return output_file
+
 
 if __name__ == "__main__":
     root = tk.Tk()

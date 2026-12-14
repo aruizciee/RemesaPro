@@ -1,5 +1,7 @@
 # RemesaPro
 
+[Guía de inicio y revisión de pagos](INICIO.md)
+
 <p align="center">
   <img src="ciee logo.png" alt="CIEE Logo" width="200"/>
 </p>
@@ -24,14 +26,14 @@ RemesaPro is a desktop application that automates the processing of expense repo
 - **IBAN lookup** – Automatically retrieves each provider's IBAN from the database
 - **SEPA XML generation** – Produces valid `pain.001.001.03` credit transfer files ready for bank import
 - **Payment validation** – Every IBAN is checked (format, country length and mod-97 check digit), amounts of 0 € are held back, debtor details are verified before anything is written, accented and special characters are converted to the SEPA character set, and repeated payments (same IBAN and amount) are flagged
-- **Excel remittance output** – Timestamped Excel file with color-coded status (green = OK, yellow = ambiguous, red = error)
+- **Excel remittance output** – Timestamped Excel file with color-coded status (green = OK, yellow = review, red = error)
 - **Interactive disambiguation** – GUI dialogs to manually resolve ambiguous matches or edit data
 - **Provider autocomplete** – Start typing a name and the matching providers from the database appear; picking one fills in the IBAN and concepto
 - **In-place table editing** – Double-click any cell to edit name, IBAN, amount or concepto without opening a dialog
 - **Row search and clipboard** – Filter the table by file, provider, IBAN or concepto, and copy/paste cells or whole providers between rows
-- **Configurable default concepto** – Set the fixed text used when a provider has no `CONCEPTO_NORMA` in the database (optionally followed by the description taken from the file name), under **⚙ Configuración**
+- **Configurable default concepto** – Set the fixed text used when a provider has no `CONCEPTO_NORMA` in the database (optionally followed by the description taken from the file name), under **Configuración**
 - **Concepto learning** – After generating the SEPA file, the conceptos you typed by hand are offered for saving into the provider database, so the next remittance reuses them
-- **Auto-update** – Checks GitHub releases for new versions and applies updates automatically
+- **Auto-update** – The packaged application checks GitHub releases and asks before updating
 - **Persistent configuration** – Saves last-used paths and SEPA debtor info to a local JSON file
 
 ### Requirements
@@ -40,7 +42,7 @@ RemesaPro is a desktop application that automates the processing of expense repo
 - Python 3.13+
 - `pandas`, `pypdf`, `openpyxl`
 
-**Required files (in the same folder as the executable or script):**
+**Files (select the provider database in the app, optional template in the working directory)**
 | File | Purpose |
 |------|---------|
 | `Base datos IBAN proveedores.xlsx` | Provider database (columns: `NOMBRE`, `IBAN`, `CONCEPTO_NORMA`) |
@@ -118,11 +120,12 @@ PDF / Excel expense reports
 
 Picking a provider from the autocomplete list fills in its IBAN and concepto from the database.
 
-Each row shows why it cannot be paid, and only `OK` rows reach the SEPA file:
+Search and filters only affect the table. Excel includes all rows. The SEPA total covers all eligible transfers, including possible duplicates. The preview shows the transfers and the XML. Use Ctrl+F to search and Ctrl+Z in the table to undo the last local change.
 
 | Status | Meaning |
 | --- | --- |
 | `OK` | Valid IBAN and a positive amount — it will be paid |
+| `POSIBLE DUPLICADO` | Same IBAN and amount. Each row is paid separately after confirmation |
 | `ERROR` | The provider was not found in the database |
 | `AMBIGUO` | Several providers match: pick one |
 | `IBAN NO VÁLIDO` | The IBAN fails the check digit, the country length or the format |
@@ -149,7 +152,7 @@ The file `Base datos IBAN proveedores.xlsx` must contain these columns:
 | `IBAN` | Provider's bank IBAN |
 | `CONCEPTO_NORMA` | Payment description/concept |
 
-If `CONCEPTO_NORMA` is empty (or the column is missing), the concepto configured under **⚙ Configuración** is used instead — the fixed text plus, optionally, the description read from the file name (`FA26_PROVIDER_DESCRIPTION.pdf` → `DESCRIPTION`). Conceptos you type by hand in the table can be written back to this column after generating the SEPA file.
+If `CONCEPTO_NORMA` is empty (or the column is missing), the concepto configured under **Configuración** is used instead — the fixed text plus, optionally, the description read from the file name (`FA26_PROVIDER_DESCRIPTION.pdf` → `DESCRIPTION`). Conceptos you type by hand in the table can be written back to this column after generating the SEPA file.
 
 ---
 
@@ -166,14 +169,14 @@ RemesaPro es una aplicación de escritorio que automatiza el procesamiento de no
 - **Búsqueda de IBAN** – Recupera automáticamente el IBAN de cada proveedor desde la base de datos
 - **Generación de XML SEPA** – Produce ficheros de transferencia de crédito `pain.001.001.03` válidos para importar en el banco
 - **Validación de los pagos** – Comprueba cada IBAN (formato, longitud del país y dígito de control mod 97), retiene los importes de 0 €, verifica los datos del ordenante antes de escribir nada, adapta acentos y símbolos al juego de caracteres SEPA y avisa de posibles pagos duplicados (mismo IBAN e importe)
-- **Remesa Excel de salida** – Archivo Excel con marca de tiempo y estado codificado por colores (verde = OK, amarillo = ambiguo, rojo = error)
+- **Remesa Excel de salida** – Archivo Excel con marca de tiempo y estado codificado por colores (verde = OK, amarillo = revisar, rojo = error)
 - **Desambiguación interactiva** – Diálogos GUI para resolver manualmente coincidencias ambiguas o editar datos
 - **Autocompletado de proveedores** – Al escribir un nombre aparecen los proveedores de la base de datos que coinciden; al elegir uno se rellenan el IBAN y el concepto
 - **Edición directa en la tabla** – Doble clic en cualquier celda para editar nombre, IBAN, importe o concepto sin abrir ninguna ventana
 - **Búsqueda y portapapeles** – Filtra la tabla por archivo, proveedor, IBAN o concepto, y copia/pega celdas o proveedores completos entre filas
-- **Concepto por defecto configurable** – En **⚙ Configuración** se define el texto fijo que se usa cuando el proveedor no tiene `CONCEPTO_NORMA` en la base de datos, con la opción de añadir la descripción del nombre del archivo
+- **Concepto por defecto configurable** – En **Configuración** se define el texto fijo que se usa cuando el proveedor no tiene `CONCEPTO_NORMA` en la base de datos, con la opción de añadir la descripción del nombre del archivo
 - **Los conceptos se aprenden** – Al generar el fichero SEPA, los conceptos que has escrito a mano se ofrecen para guardarlos en la base de datos de proveedores y reutilizarlos en las siguientes remesas
-- **Actualización automática** – Comprueba las versiones en GitHub Releases y aplica actualizaciones automáticamente
+- **Actualización automática** – El ejecutable consulta las versiones publicadas en GitHub y solicita confirmación para actualizarse
 - **Configuración persistente** – Guarda las rutas utilizadas y los datos del ordenante SEPA en un archivo JSON local
 
 ### Requisitos
@@ -182,7 +185,7 @@ RemesaPro es una aplicación de escritorio que automatiza el procesamiento de no
 - Python 3.13+
 - `pandas`, `pypdf`, `openpyxl`
 
-**Archivos necesarios (en la misma carpeta que el ejecutable o el script):**
+**Archivos (selecciona la base en la aplicación, plantilla opcional en la carpeta de ejecución)**
 | Archivo | Propósito |
 |---------|-----------|
 | `Base datos IBAN proveedores.xlsx` | Base de datos de proveedores (columnas: `NOMBRE`, `IBAN`, `CONCEPTO_NORMA`) |
@@ -260,11 +263,12 @@ PDFs / Excel con notas de gasto
 
 Al elegir un proveedor en la lista de autocompletado se rellenan su IBAN y su concepto desde la base de datos.
 
-Cada fila indica por qué no se puede pagar, y solo las que están en `OK` llegan al fichero SEPA:
+Los filtros solo afectan a la tabla. Excel incluye todas las filas. El total SEPA incluye las transferencias válidas y los posibles duplicados. La vista previa muestra el listado y el XML. Usa Ctrl+F para buscar y Ctrl+Z en la tabla para deshacer el último cambio local.
 
 | Estado | Significado |
 | --- | --- |
 | `OK` | IBAN válido e importe positivo: se paga |
+| `POSIBLE DUPLICADO` | Mismo IBAN e importe. Cada fila se paga por separado si confirmas |
 | `ERROR` | No se encontró el proveedor en la base de datos |
 | `AMBIGUO` | Hay varios proveedores posibles: elige uno |
 | `IBAN NO VÁLIDO` | El IBAN falla el dígito de control, la longitud del país o el formato |
@@ -291,7 +295,7 @@ El archivo `Base datos IBAN proveedores.xlsx` debe contener estas columnas:
 | `IBAN` | IBAN bancario del proveedor |
 | `CONCEPTO_NORMA` | Descripción / concepto del pago |
 
-Si `CONCEPTO_NORMA` está vacío (o falta la columna), se usa el concepto definido en **⚙ Configuración**: el texto fijo y, si está marcada la opción, la descripción que se lee del nombre del archivo (`FA26_PROVEEDOR_DESCRIPCION.pdf` → `DESCRIPCION`). Los conceptos que escribas a mano en la tabla se pueden guardar en esta columna al generar el fichero SEPA.
+Si `CONCEPTO_NORMA` está vacío (o falta la columna), se usa el concepto definido en **Configuración**: el texto fijo y, si está marcada la opción, la descripción que se lee del nombre del archivo (`FA26_PROVEEDOR_DESCRIPCION.pdf` → `DESCRIPCION`). Los conceptos que escribas a mano en la tabla se pueden guardar en esta columna al generar el fichero SEPA.
 
 ---
 
