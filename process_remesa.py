@@ -22,6 +22,14 @@ from urllib import request as urllib_request
 from xml.etree.ElementTree import Element, SubElement, tostring, fromstring, indent
 import ssl
 
+from informes_gastos import is_transfer, other_method, read_report, restrict_legacy
+from cuentas import (
+    AccountIndex, account_review, clean_db_value, create_accounts_template, find_db_row, write_clean_accounts,
+    export_account_issues, REVIEW_SHEET,
+    iban_error, iban_is_valid, normalize_iban, normalize_text, provider_key, read_database,
+    save_provider_changes,
+)
+
 # Pre-compiled regex patterns
 # Importe con decimales: "1.234,56" / "1,234.56" / "28,92".
 # Los límites (?<![\d.,]) y (?!\d) evitan cortar un número por la mitad:
@@ -121,79 +129,6 @@ def parse_amount(value):
         return float(s)
 
 
-def normalize_text(text):
-    """
-    Normalize text:
-    1. Lowercase
-    2. Strip whitespace
-    3. Remove accents (NFD normalization)
-    """
-    if not isinstance(text, str): return ""
-    text = text.lower().strip()
-    return ''.join(c for c in unicodedata.normalize('NFD', text) if unicodedata.category(c) != 'Mn')
-
-# ── Validación de IBAN ────────────────────────────────────────────────────────
-# Longitud oficial del IBAN por país (registro ISO 13616).
-IBAN_COUNTRY_LENGTHS = {
-    "AD": 24, "AE": 23, "AL": 28, "AT": 20, "AZ": 28, "BA": 20, "BE": 16, "BG": 22,
-    "BH": 22, "BR": 29, "BY": 28, "CH": 21, "CR": 22, "CY": 28, "CZ": 24, "DE": 22,
-    "DK": 18, "DO": 28, "EE": 20, "EG": 29, "ES": 24, "FI": 18, "FO": 18, "FR": 27,
-    "GB": 22, "GE": 22, "GI": 23, "GL": 18, "GR": 27, "GT": 28, "HR": 21, "HU": 28,
-    "IE": 22, "IL": 23, "IQ": 23, "IS": 26, "IT": 27, "JO": 30, "KW": 30, "KZ": 20,
-    "LB": 28, "LC": 32, "LI": 21, "LT": 20, "LU": 20, "LV": 21, "LY": 25, "MC": 27,
-    "MD": 24, "ME": 22, "MK": 19, "MR": 27, "MT": 31, "MU": 30, "NL": 18, "NO": 15,
-    "PK": 24, "PL": 28, "PS": 29, "PT": 25, "QA": 29, "RO": 24, "RS": 22, "SA": 24,
-    "SC": 31, "SE": 24, "SI": 19, "SK": 24, "SM": 27, "ST": 25, "SV": 28, "TL": 23,
-    "TN": 24, "TR": 26, "UA": 29, "VA": 22, "VG": 24, "XK": 20,
-}
-
-# Marcadores que la aplicación escribe en la columna IBAN cuando no hay uno real
-IBAN_PLACEHOLDERS = ("", "NO ENCONTRADO", "AMBIGUO")
-
-_RE_IBAN_FORMAT = re.compile(r"^[A-Z]{2}\d{2}[A-Z0-9]{10,30}$")
-
-
-def normalize_iban(value):
-    """Deja el IBAN en mayúsculas y sin espacios ni separadores."""
-    if value is None:
-        return ""
-    return re.sub(r"[\s.\-]", "", str(value)).upper()
-
-
-def iban_is_valid(value):
-    """Valida un IBAN: formato, longitud del país y dígito de control (mod 97)."""
-    iban = normalize_iban(value)
-    if not iban or iban in IBAN_PLACEHOLDERS or not _RE_IBAN_FORMAT.match(iban):
-        return False
-    expected_length = IBAN_COUNTRY_LENGTHS.get(iban[:2])
-    if expected_length is not None and len(iban) != expected_length:
-        return False
-    # Se mueven los 4 primeros caracteres al final y cada letra pasa a número (A=10…Z=35)
-    rearranged = iban[4:] + iban[:4]
-    try:
-        digits = "".join(str(int(char, 36)) for char in rearranged)
-    except ValueError:
-        return False
-    return int(digits) % 97 == 1
-
-
-def iban_error(value):
-    """Devuelve el motivo por el que un IBAN no es válido, o None si lo es."""
-    iban = normalize_iban(value)
-    if not iban or iban in IBAN_PLACEHOLDERS:
-        return "falta el IBAN"
-    if not _RE_IBAN_FORMAT.match(iban):
-        return "el formato no es un IBAN (debe ser 2 letras + 2 dígitos + cuenta)"
-    expected_length = IBAN_COUNTRY_LENGTHS.get(iban[:2])
-    if expected_length is None:
-        return f"el código de país '{iban[:2]}' no existe"
-    if len(iban) != expected_length:
-        return f"un IBAN de {iban[:2]} tiene {expected_length} caracteres y este tiene {len(iban)}"
-    if not iban_is_valid(iban):
-        return "el dígito de control no cuadra (suele ser una errata)"
-    return None
-
-
 # ── Juego de caracteres admitido por SEPA ─────────────────────────────────────
 # Los bancos rechazan caracteres fuera del subconjunto latino básico de SEPA.
 SEPA_ALLOWED_CHARS = set(
@@ -255,6 +190,43 @@ def manual_amount(text):
     return amount
 
 
+def is_request(record):
+    return (record.get("INFORME") or {}).get("tipo") == "Petición"
+
+
+def review_only(report):
+    """Los documentos excluidos en origen no necesitan datos del directorio bancario."""
+    return bool(report and (report.get("tipo") == "Petición" or
+                            (report.get("estado") and not report.get("confirmable"))))
+
+
+def reported_name(row):
+    """Nombre de origen, independiente del proveedor que se elija en la tabla."""
+    report = row.get("INFORME") or {}
+    return report.get("nombre", "" if report.get("tipo") == "Gastos" else None)
+
+
+def review_account(row, index):
+    """Mantiene el aviso hasta verificar explícitamente este titular y esta cuenta."""
+    if review_only(row.get("INFORME")):
+        return
+    row["FILA_CUENTA"] = index.row_number(row.get("NOMBRE"), row.get("IBAN"), row.get("CONCEPTO_NORMA"))
+    reason, reference = index.warning(row.get("NOMBRE"), row.get("IBAN"), reported_name(row))
+    if reference:
+        row["CUENTA_PENDIENTE"] = reason
+        row["REFERENCIA_CUENTA"] = reference
+    else:
+        row.pop("CUENTA_PENDIENTE", None)
+        row.pop("REFERENCIA_CUENTA", None)
+    if not reference or reference != row.get("CUENTA_VERIFICADA"):
+        row.pop("CUENTA_VERIFICADA", None)
+
+
+def confirmed_payment(record):
+    """Ligar la revisión manual al titular, cuenta y saldo que se confirmaron."""
+    return [provider_key(record.get("NOMBRE")), normalize_iban(record.get("IBAN")), record.get("IMPORTE")]
+
+
 def payment_issue(record):
     """Clasifica una línea: OK, o el problema que impide pagarla."""
     name = str(record.get('NOMBRE', ''))
@@ -264,10 +236,29 @@ def payment_issue(record):
     except (TypeError, ValueError):
         amount = 0.0
 
+    report = record.get("INFORME") or {}
+    if is_request(record):
+        return ("PETICIÓN", "warn", True, "se revisa por separado, fuera de la remesa SEPA")
+    if report.get("moneda") and report["moneda"] != "EUR":
+        return ("OTRA DIVISA", "warn", True, "SEPA solo admite euros")
+    confirmable = report.get("confirmable") and report.get("estado") in {"REVISAR PAGO", "REVISAR PDF"}
+    if report.get("estado") and not confirmable:
+        return (report["estado"], "warn", True, report.get("motivo"))
+    if report.get("tipo") == "Gastos":
+        if report.get("moneda") != "EUR":
+            return ("REVISAR TOTAL", "warn", True, "no se ha podido confirmar que el saldo esté en euros")
+        issue = other_method(report.get("metodo"), record.get("FILENAME", ""))
+        if issue:
+            return (issue[0], "warn", True, issue[1])
+        if not confirmable and not is_transfer(report.get("metodo")):
+            return ("REVISAR PAGO", "warn", True, "falta confirmar la forma de pago")
+    if record.get("CUENTA_PENDIENTE") and (not record.get("REFERENCIA_CUENTA") or
+            record.get("CUENTA_VERIFICADA") != record.get("REFERENCIA_CUENTA")):
+        return ("REVISAR CUENTA", "warn", True, record["CUENTA_PENDIENTE"])
     if "ERROR" in name or normalize_iban(iban) == "NOENCONTRADO" or not iban.strip():
         return ("ERROR", "error", True, "no se encontró el proveedor en la base de datos")
     if iban.strip().upper() == "AMBIGUO":
-        return ("AMBIGUO", "warn", True, "hay varios proveedores posibles: elige uno")
+        return ("AMBIGUO", "warn", True, "comprueba el titular y elige una cuenta en el detalle")
 
     reason = iban_error(iban)
     if reason:
@@ -276,6 +267,10 @@ def payment_issue(record):
         return ("ERROR", "error", True, "falta el nombre del proveedor")
     if name.startswith(("REVISAR:", "AMBIGUO:", "NO NAME (")):
         return ("AMBIGUO", "warn", True, "confirma el nombre del proveedor")
+    if confirmable and record.get("PAGO_CONFIRMADO") != confirmed_payment(record):
+        return (report["estado"], "warn", True, report["motivo"])
+    if report and amount != report.get("importe"):
+        return ("REVISAR TOTAL", "warn", True, "el importe no coincide con el saldo del informe")
     if amount >= 1e16:
         return ("ERROR", "error", True, "el importe excede la precisión admitida en el XML")
     if not math.isfinite(amount) or round(amount, 2) <= 0:
@@ -333,16 +328,6 @@ def sepa_config_errors(config):
     return errors
 
 
-def clean_db_value(value):
-    """Convierte un valor de la BD en texto limpio ('' si está vacío o es NaN)."""
-    if value is None:
-        return ""
-    text = str(value).strip()
-    if not text or text.lower() in ("nan", "none", "nat"):
-        return ""
-    return text
-
-
 def concept_settings(config):
     """Texto fijo y opciones del concepto por defecto, siempre con valores válidos."""
     config = config or {}
@@ -373,65 +358,6 @@ def build_default_concept(filename, config=None):
         return base
     description = description_from_filename(filename)
     return f"{base} {description}".strip() if description else base
-
-
-def find_db_row(db_df, name):
-    """Busca una fila de la BD por nombre exacto (sin distinguir mayúsculas ni acentos)."""
-    if db_df is None or 'NOMBRE' not in getattr(db_df, 'columns', []):
-        return None
-    target = normalize_text(name)
-    if not target:
-        return None
-    matches = db_df[db_df["NOMBRE"].map(normalize_text) == target]
-    if matches.empty or matches["IBAN"].map(normalize_iban).nunique() > 1:
-        return None
-    return matches.iloc[0]
-
-
-def save_provider_changes(path, changes):
-    """Modifica solo los campos solicitados de la primera hoja, sin reconstruir el libro."""
-    path = os.path.abspath(path)
-    original = os.stat(path)
-    workbook = openpyxl.load_workbook(path)
-    sheet = workbook.worksheets[0]
-    columns = {str(cell.value).strip(): cell.column for cell in sheet[1]}
-    if not REQUIRED_DB_COLUMNS.issubset(columns):
-        raise ValueError("Comprueba las columnas NOMBRE e IBAN.")
-    indices = {}
-    for row in range(2, sheet.max_row + 1):
-        key = normalize_text(sheet.cell(row, columns["NOMBRE"]).value)
-        if key:
-            indices.setdefault(key, []).append(row)
-    for name, field, previous, value in changes:
-        key = normalize_text(name)
-        matches = indices.get(key, [])
-        if not key or len(matches) > 1 or bool(matches) != (previous is not None):
-            raise ValueError(f"Revisa el proveedor «{name}» en el Excel antes de actualizarlo.")
-        if matches:
-            row = matches[0]
-        else:
-            row = sheet.max_row + 1
-            cell = sheet.cell(row, columns["NOMBRE"], name)
-            cell.data_type = "s"
-            indices[key] = [row]
-        if field not in columns:
-            columns[field] = sheet.max_column + 1
-            sheet.cell(1, columns[field], field)
-        cell = sheet.cell(row, columns[field])
-        if cell.data_type == "f" or clean_db_value(cell.value) != (previous or ""):
-            raise ValueError(f"El dato de «{name}» ha cambiado o contiene una fórmula. Revisa el Excel.")
-        cell.value = value
-        cell.data_type = "s"
-
-    with tempfile.TemporaryDirectory(dir=os.path.dirname(path)) as folder:
-        temporary = os.path.join(folder, "proveedores.xlsx")
-        workbook.save(temporary)
-        refreshed = read_database(temporary)
-        if os.stat(path).st_mtime_ns != original.st_mtime_ns:
-            raise ValueError("La base ha cambiado durante el guardado. Vuelve a analizarla.")
-        os.chmod(temporary, original.st_mode)
-        os.replace(temporary, path)
-    return refreshed
 
 
 class AutocompleteEntry(tk.Entry):
@@ -483,7 +409,7 @@ class AutocompleteEntry(tk.Entry):
         clean = []
         for value in values or []:
             text = str(value).strip()
-            key = normalize_text(text)
+            key = provider_key(text)
             if text and key not in seen:
                 seen.add(key)
                 clean.append(text)
@@ -538,7 +464,6 @@ class AutocompleteEntry(tk.Entry):
         self._listbox.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
         scrollbar.pack(side=tk.RIGHT, fill=tk.Y)
         self._listbox.bind("<ButtonRelease-1>", lambda e: self._accept_selection())
-        self._listbox.bind("<Motion>", self._on_list_motion)
 
     def show_list(self, matches=None):
         if matches is None:
@@ -551,9 +476,13 @@ class AutocompleteEntry(tk.Entry):
         for name in matches:
             self._listbox.insert(tk.END, name)
         self._listbox.selection_clear(0, tk.END)
-        self._listbox.selection_set(0)
-        self._listbox.activate(0)
-        self._listbox.see(0)
+        # Tabulador solo puede aceptar el nombre escrito o una elección explícita.
+        key = provider_key(self.get())
+        exact = next((i for i, name in enumerate(matches) if provider_key(name) == key), None)
+        if exact is not None:
+            self._listbox.selection_set(exact)
+            self._listbox.activate(exact)
+            self._listbox.see(exact)
         self._listbox.configure(height=min(len(matches), self.MAX_VISIBLE_ROWS))
 
         self._popup.update_idletasks()
@@ -586,12 +515,13 @@ class AutocompleteEntry(tk.Entry):
     def _move_selection(self, delta):
         if not self._list_visible():
             self.show_list()
-            return
+            if not self._list_visible():
+                return
         size = self._listbox.size()
         if not size:
             return
         current = self._listbox.curselection()
-        index = (current[0] if current else 0) + delta
+        index = current[0] + delta if current else (0 if delta > 0 else size - 1)
         index = max(0, min(size - 1, index))
         self._listbox.selection_clear(0, tk.END)
         self._listbox.selection_set(index)
@@ -621,13 +551,6 @@ class AutocompleteEntry(tk.Entry):
             return
         self.show_list()
 
-    def _on_list_motion(self, event):
-        index = self._listbox.nearest(event.y)
-        if index >= 0:
-            self._listbox.selection_clear(0, tk.END)
-            self._listbox.selection_set(index)
-            self._listbox.activate(index)
-
     def _on_down(self, event):
         self._move_selection(1)
         return "break"
@@ -638,7 +561,9 @@ class AutocompleteEntry(tk.Entry):
 
     def _on_return(self, event):
         if self._list_visible():
-            return self._accept_selection()
+            if self._listbox.curselection():
+                return self._accept_selection()
+            self.hide_list()
         if self.on_commit:
             self.on_commit()
             return "break"
@@ -646,8 +571,9 @@ class AutocompleteEntry(tk.Entry):
 
     def _on_tab(self, event, shift=False):
         if self._list_visible():
-            self._accept_selection()
-            return "break"
+            if self._listbox.curselection():
+                return self._accept_selection()
+            self.hide_list()
         if self.on_tab:
             self.on_tab(shift)
             return "break"
@@ -694,80 +620,80 @@ def dialog_header(window, title):
 
 
 class AmbiguityResolverDialog(tk.Toplevel):
-    def __init__(self, parent, candidates_with_ibans, callback, manual_edit_callback=None):
+    """La persona elige expresamente una fila del directorio. Nunca se presupone la primera."""
+
+    def __init__(self, parent, options, callback, manual_edit_callback, *, explanation, warnings):
         super().__init__(parent)
         self.transient(parent)
         self.bind("<Escape>", lambda _: self.destroy())
         self.grab_set()
         self.title("Seleccionar proveedor")
-        self.geometry("720x450")
+        self.geometry(f"{min(1000, parent.winfo_screenwidth()-60)}x{min(440, parent.winfo_screenheight()-90)}")
+        self.minsize(700, 365)
         self.callback = callback
-        self.manual_edit_callback = manual_edit_callback
-        self.selected_name = None
-        self.selected_iban = None
-        
-        # Header
+        self.options = options
+        self.warnings = warnings
         dialog_header(self, "Selecciona la cuenta del proveedor")
-        tk.Label(self, text="Hay varias coincidencias. Comprueba el nombre y el IBAN antes de elegir.").pack(pady=5)
+        tk.Label(self, text=explanation, wraplength=800, justify="left", anchor="w").pack(
+            fill="x", padx=20, pady=(4, 12))
 
-        # Listbox with candidates
-        list_frame = tk.Frame(self)
-        list_frame.pack(fill=tk.BOTH, expand=True, padx=20, pady=10)
-        
-        scrollbar = tk.Scrollbar(list_frame)
-        scrollbar.pack(side=tk.RIGHT, fill=tk.Y)
-        
-        self.listbox = tk.Listbox(list_frame, yscrollcommand=scrollbar.set, 
-                                   font=("Consolas", 10), height=10)
-        self.listbox.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
-        scrollbar.config(command=self.listbox.yview)
-        
-        # Populate listbox
-        self.candidates = candidates_with_ibans
-        for name, iban in candidates_with_ibans:
-            display = f"{name:<40} → {iban}"
-            self.listbox.insert(tk.END, display)
-        
-        # Add "None of these" option
-        self.listbox.insert(tk.END, "")  # Separator
-        self.listbox.insert(tk.END, "Ninguna de estas · Editar manualmente")
-        
-        # Buttons
-        btn_frame = tk.Frame(self)
-        btn_frame.pack(pady=10)
-        
-        ttk.Button(btn_frame, text="Seleccionar", command=self.select, style="Main.TButton").pack(side=tk.LEFT, padx=5)
-        ttk.Button(btn_frame, text="Cancelar", command=self.destroy, style="Soft.TButton").pack(side=tk.LEFT, padx=5)
-
-        # Double-click to select
-        self.listbox.bind("<Double-Button-1>", lambda e: self.select())
-        
-        # Select first by default
-        if candidates_with_ibans:
-            self.listbox.selection_set(0)
-    
-    def select(self):
-        selection = self.listbox.curselection()
-        if not selection:
-            messagebox.showwarning("Aviso", "Selecciona un registro.")
-            return
-        
-        idx = selection[0]
-        
-        # Check if "None of these" was selected
-        if idx >= len(self.candidates):
-            # User wants to edit manually
+        def edit():
             self.destroy()
-            if self.manual_edit_callback:
-                self.manual_edit_callback()
+            manual_edit_callback()
+
+        actions = tk.Frame(self)
+        actions.pack(side="bottom", fill="x", padx=20, pady=14)
+        self.use = ttk.Button(actions, text="Usar esta cuenta", command=self.select,
+                              style="Main.TButton", state="disabled")
+        self.use.pack(side="right")
+        ttk.Button(actions, text="Cancelar", command=self.destroy, style="Soft.TButton").pack(side="right", padx=8)
+        ttk.Button(actions, text="Editar manualmente", command=edit, style="Soft.TButton").pack(side="left")
+        self.notice = tk.Label(self, bg="#fff8e6", fg="#835008", anchor="w", wraplength=800, justify="left",
+                               padx=12, pady=10)
+        self.notice.pack(side="bottom", fill="x", padx=20, pady=(8, 0))
+
+        frame = ttk.Frame(self)
+        frame.pack(fill="both", expand=True, padx=20)
+        columns = ("Fila", "Proveedor", "IBAN", "Concepto")
+        self.table = ttk.Treeview(frame, columns=columns, show="headings", selectmode="browse")
+        for col, width in zip(columns, (65, 225, 305, 230)):
+            self.table.heading(col, text=col, anchor="w")
+            self.table.column(col, width=width, minwidth=width, stretch=col != "Fila")
+        for i, (name, iban, concept, number) in enumerate(options):
+            tags = ("error",) if iban_error(iban) else ("stripe",) if i % 2 else ()
+            self.table.insert("", "end", iid=str(i), values=(number, name, iban or "Falta el IBAN",
+                                                             concept or "Concepto por defecto"), tags=tags)
+        self.table.tag_configure("error", foreground="#992f26", background="#fff1ef")
+        self.table.tag_configure("stripe", background="#f2f6fa")
+        attach_scrollbars(frame, self.table)
+        self.table.bind("<<TreeviewSelect>>", self.show_detail)
+        self.table.bind("<Return>", lambda _: self.select())
+        self.show_detail()
+
+    def show_detail(self, _event=None):
+        selected = self.table.selection()
+        if not selected:
+            self.notice.config(text="Selecciona una fila y comprueba el titular, el IBAN y el concepto antes de continuar.")
+            self.use.configure(state="disabled")
             return
-        
-        self.selected_name, self.selected_iban = self.candidates[idx]
-        
-        if self.callback:
-            self.callback(self.selected_name, self.selected_iban)
-        
+        i = int(selected[0])
+        name, iban, concept, number = self.options[i]
+        reason = iban_error(iban)
+        detail = f"Fila {number}  ·  {name}  ·  {iban or 'Sin IBAN'}  ·  {concept or 'Concepto por defecto'}"
+        warning = reason or self.warnings[i] or "Verifica la titularidad antes de utilizar esta cuenta."
+        self.notice.config(text=detail + "\n" + warning)
+        self.use.configure(state="disabled" if reason else "normal")
+
+    def select(self):
+        selected = self.table.selection()
+        if not selected:
+            return
+        option = self.options[int(selected[0])]
+        if iban_error(option[1]):
+            return
+        self.callback(*option)
         self.destroy()
+
 
 class SepaConfigDialog(tk.Toplevel):
     """Dialog to configure SEPA debtor (ordenante) details and the default concept."""
@@ -1002,8 +928,67 @@ def generate_sepa_xml(results, config, output_path=None, exec_date=None):
     return output_path
 
 
+def describe_report(report):
+    """Resumen del origen y del saldo antes de cualquier edición manual."""
+    parts = [report["tipo"], report.get("metodo") or "Sin forma de pago indicada"]
+    for field, label in [("gastos", "Total"), ("anticipo", "Anticipo"), ("reembolso", "A reembolsar"),
+                         ("devolucion", "A devolver"), ("peticion", "Solicitado")]:
+        if field in report:
+            parts.append(f"{label} {format_euros(report[field])} {report['moneda']}")
+    summary = "  ·  ".join(parts[:2])
+    if len(parts) > 2:
+        summary += "\n" + "  ·  ".join(parts[2:])
+    if report.get("nombre"):
+        summary = "Titular del informe  ·  " + report["nombre"] + "\n" + summary
+    if report.get("motivo"):
+        summary += "\n" + report["motivo"]
+    return summary
+
+
+def open_original(parent, path):
+    try:
+        if not path or not os.path.isfile(path) or not path.lower().endswith((".pdf", ".xlsx")):
+            raise ValueError("No se encuentra el PDF o el Excel original.")
+        if platform.system() == "Windows":
+            os.startfile(path)
+        else:
+            subprocess.Popen(["open" if platform.system() == "Darwin" else "xdg-open", path])
+    except Exception as exc:
+        messagebox.showerror("No se pudo abrir el archivo", str(exc), parent=parent)
+
+
+class ReadOnlyDialog(tk.Toplevel):
+    def __init__(self, parent, row):
+        super().__init__(parent)
+        self.transient(parent)
+        self.bind("<Escape>", lambda _: self.destroy())
+        self.grab_set()
+        report = row["INFORME"]
+        if is_request(row):
+            self.title("Revisar petición de fondos")
+            dialog_header(self, "Petición de fondos · Fuera de SEPA")
+            amount = (f"{format_euros(report['peticion'])} {report['moneda']}"
+                      if "peticion" in report else "Importe no disponible")
+            details = [("Solicitante", report.get("nombre")), ("Fecha", report.get("fecha")),
+                       ("Descripción", report.get("descripcion")), ("Solicitado", amount)]
+            reason = report.get("motivo")
+        else:
+            self.title("Revisar documento")
+            dialog_header(self, report["estado"] + " · Fuera de SEPA")
+            details = [("Archivo", row["FILENAME"]), ("Fecha", report.get("fecha")),
+                       ("Descripción", report.get("descripcion"))]
+            reason = describe_report(report)
+        for text, value in details:
+            tk.Label(self, text=f"{text}   ·   {value or '—'}", wraplength=500, justify="left").pack(
+                anchor="w", padx=20, pady=5)
+        tk.Label(self, text=reason, wraplength=480, fg="#50677e", justify="left").pack(padx=20, pady=12)
+        ttk.Button(self, text="Abrir PDF" if is_request(row) else "Abrir archivo original", style="Main.TButton",
+                   command=lambda: open_original(self, row.get("FULLPATH"))).pack(side="left", padx=20, pady=15)
+        ttk.Button(self, text="Cerrar", style="Soft.TButton", command=self.destroy).pack(side="right", padx=20)
+
+
 class EditDialog(tk.Toplevel):
-    def __init__(self, parent, result_data, db_df, save_callback):
+    def __init__(self, parent, result_data, db_df, save_callback, *, directory=None):
         super().__init__(parent)
         self.transient(parent)
         self.bind("<Escape>", lambda _: self.destroy())
@@ -1041,7 +1026,8 @@ class EditDialog(tk.Toplevel):
         
         tk.Label(input_frame, text="Importe:").grid(row=2, column=0, sticky="w")
         self.amount_var = tk.StringVar(value=format_euros(result_data["IMPORTE"]))
-        ttk.Entry(input_frame, textvariable=self.amount_var, style="Input.TEntry").grid(
+        ttk.Entry(input_frame, textvariable=self.amount_var, style="Input.TEntry",
+                  state="readonly" if result_data.get("INFORME") else "normal").grid(
             row=2, column=1, sticky="ew", pady=5)
 
         tk.Label(input_frame, text="Concepto:").grid(row=3, column=0, sticky="w")
@@ -1049,10 +1035,48 @@ class EditDialog(tk.Toplevel):
         ttk.Entry(input_frame, textvariable=self.concepto_var, style="Input.TEntry").grid(
             row=3, column=1, sticky="ew", pady=5)
 
+        report = result_data.get("INFORME") or {}
+        self.account_check = tk.BooleanVar(value=False)
+        self.index = directory or (AccountIndex(db_df) if db_df is not None else None)
+        self.confirm_var = tk.BooleanVar(value=result_data.get("PAGO_CONFIRMADO") == confirmed_payment(result_data))
+        for var in (self.name_var, self.iban_var):
+            var.trace_add("write", lambda *_: self.confirm_var.set(False))
+        if report:
+            summary = describe_report(report)
+            tk.Label(self, text=summary, bg="#f2f6fa", fg="#18344d", wraplength=520,
+                     anchor="w", justify="left", padx=12, pady=9).pack(fill="x", padx=PADDING, pady=5)
+            if report.get("confirmable"):
+                tk.Checkbutton(self, text="Confirmo que es un reembolso en euros por transferencia",
+                               variable=self.confirm_var, highlightthickness=0).pack(anchor="w", padx=PADDING)
+        self.account_note = tk.Label(self, text="", fg="#835008", wraplength=500, justify="left")
+        self.account_control = tk.Checkbutton(self, text="He verificado el titular y el IBAN de este pago",
+                                              variable=self.account_check, highlightthickness=0)
         # Actions
         btn_frame = tk.Frame(self)
         btn_frame.pack(fill=tk.X, pady=20, padx=PADDING)
         
+        def update_account(*_):
+            if self.index is None:
+                return
+            reason, ref = self.index.warning(self.name_var.get(), self.iban_var.get(), reported_name(result_data))
+            self.account_check.set(bool(ref and ref == result_data.get("CUENTA_VERIFICADA")))
+            number = self.index.row_number(self.name_var.get(), self.iban_var.get(), self.concepto_var.get())
+            if reason:
+                self.account_note.config(text=reason)
+                self.account_note.config(fg="#835008")
+                self.account_note.pack(anchor="w", padx=PADDING, before=btn_frame)
+                self.account_control.pack(anchor="w", padx=PADDING, before=btn_frame)
+            else:
+                self.account_control.pack_forget()
+                if number:
+                    self.account_note.configure(text=f"Base de proveedores  ·  Fila {number}", fg="#006c65")
+                    self.account_note.pack(anchor="w", padx=PADDING, before=btn_frame)
+                else:
+                    self.account_note.pack_forget()
+        for var in (self.name_var, self.iban_var):
+            var.trace_add("write", update_account)
+        update_account()
+
         # 1. Open PDF
         ttk.Button(btn_frame, text="Abrir archivo original", command=self.open_pdf, style="Soft.TButton").pack(fill=tk.X, pady=5)
         
@@ -1076,7 +1100,7 @@ class EditDialog(tk.Toplevel):
 
     def _on_provider_selected(self, name):
         """Al elegir un proveedor se rellenan IBAN y concepto desde la BD."""
-        row = find_db_row(self.db_df, name)
+        row = self.index.unique(name) if self.index else None
         if row is None:
             self.iban_var.set("")
             return
@@ -1086,20 +1110,7 @@ class EditDialog(tk.Toplevel):
             self.concepto_var.set(concepto)
 
     def open_pdf(self):
-        try:
-            filepath = self.result_data.get('FULLPATH')
-            if not filepath or not os.path.exists(filepath):
-                messagebox.showerror("Error", "No se encuentra el archivo original.")
-                return
-            system = platform.system()
-            if system == "Windows":
-                os.startfile(filepath)
-            elif system == "Darwin":
-                subprocess.Popen(["open", filepath])
-            else:
-                subprocess.Popen(["xdg-open", filepath])
-        except Exception as e:
-            messagebox.showerror("Error", f"No se pudo abrir el archivo: {e}")
+        open_original(self, self.result_data.get("FULLPATH"))
 
     def save(self):
         try:
@@ -1107,16 +1118,38 @@ class EditDialog(tk.Toplevel):
         except ValueError as exc:
             messagebox.showerror("Importe no válido", str(exc), parent=self)
             return
-        if (normalize_text(self.name_var.get()) != normalize_text(self.result_data["NOMBRE"])
+        if (provider_key(self.name_var.get()) != provider_key(self.result_data["NOMBRE"])
                 and normalize_iban(self.iban_var.get()) == normalize_iban(self.result_data["IBAN"])
                 and iban_is_valid(self.iban_var.get()) and not messagebox.askyesno(
                     "Confirmar cuenta", "Has cambiado de proveedor. ¿Mantener el mismo IBAN?", parent=self)):
             return
-        if self.iban_var.get().strip().upper() != "AMBIGUO":
-            self.result_data["AMBIGUOUS_CANDIDATES"] = None
-        self.result_data['NOMBRE'] = self.name_var.get().strip()
-        self.result_data['IBAN'] = self.iban_var.get().strip()
+        if self.result_data.get("INFORME") and amount != self.result_data["INFORME"].get("importe"):
+            messagebox.showerror("Saldo del informe", "El importe debe coincidir con el saldo del informe.", parent=self)
+            return
+        report = self.result_data.get("INFORME") or {}
+        name, iban = self.name_var.get().strip(), self.iban_var.get().strip()
+        if (self.add_db_var.get() and self.index is not None
+                and self.index.warning(name, iban, reported_name(self.result_data))[0] and not self.account_check.get()):
+            messagebox.showwarning("Verificar cuenta", "Verifica el titular y el IBAN antes de guardarlos en la base.",
+                                   parent=self)
+            return
+        self.result_data["AMBIGUOUS_CANDIDATES"] = None
+        self.result_data["NOMBRE"] = name
+        self.result_data["IBAN"] = iban
+        if self.index and not iban and self.index.unique(name) is None:
+            choices = self.index.choices([name])
+            if choices:
+                self.result_data["AMBIGUOUS_CANDIDATES"] = list(dict.fromkeys((n, i) for n, i, _, _ in choices))
+                self.result_data["IBAN"] = "AMBIGUO"
+        if self.index is not None:
+            review_account(self.result_data, self.index)
+            if self.account_check.get() and self.result_data.get("REFERENCIA_CUENTA"):
+                self.result_data["CUENTA_VERIFICADA"] = self.result_data["REFERENCIA_CUENTA"]
+            else:
+                self.result_data.pop("CUENTA_VERIFICADA", None)
         self.result_data['IMPORTE'] = amount
+        if report.get("confirmable"):
+            self.result_data["PAGO_CONFIRMADO"] = confirmed_payment(self.result_data) if self.confirm_var.get() else None
         concepto = self.concepto_var.get()
         if concepto != self.result_data.get('CONCEPTO_NORMA', ''):
             self.result_data['CONCEPTO_ORIGEN'] = CONCEPT_MANUAL
@@ -1301,9 +1334,261 @@ class SepaPreviewDialog(tk.Toplevel):
         raw.config(state="disabled")
 
 
+def account_differences(rows, database, *, index=None):
+    """Revisar tanto los cambios de IBAN como nuevos homónimos y cuentas compartidas."""
+    index = index or AccountIndex(database)
+    alerts = []
+    for row in rows:
+        if is_payable(row):
+            reason, ref = index.warning(row["NOMBRE"], row["IBAN"], reported_name(row))
+            if ref and ref != row.get("CUENTA_VERIFICADA"):
+                alerts.append(f"{row['NOMBRE']} · cuenta terminada en {normalize_iban(row['IBAN'])[-4:]} · {reason}")
+    return alerts
+
+
+class AccountsDialog(tk.Toplevel):
+    """Diagnóstico de solo lectura, independiente de la remesa que esté en pantalla."""
+
+    def __init__(self, parent, path, select):
+        super().__init__(parent)
+        self.title("Revisar cuentas · RemesaPro")
+        self.transient(parent)
+        self.grab_set()
+        self.bind("<Escape>", lambda _: self.destroy())
+        self.geometry(f"{min(1080, parent.winfo_screenwidth()-60)}x{min(665, parent.winfo_screenheight()-90)}")
+        self.minsize(790, 390)
+        self.select = select
+        self.path = ""
+        self.rows = []
+        dialog_header(self, "Cuentas de proveedores")
+        tools = tk.Frame(self)
+        tools.pack(fill="x", padx=20, pady=5)
+        ttk.Button(tools, text="Elegir Excel", style="Main.TButton", command=self.choose).pack(side="left")
+        ttk.Button(tools, text="Crear plantilla", style="Soft.TButton", command=self.create).pack(side="left", padx=8)
+        self.clean_button = ttk.Button(tools, text="Copia sin duplicados", style="Soft.TButton",
+                                       state="disabled", command=self.copy_clean)
+        self.clean_button.pack(side="left", padx=(0, 8))
+        self.book = tk.Label(tools, text="Selecciona un archivo .xlsx", anchor="w", fg="#50677e")
+        self.book.pack(side="left", padx=5, fill="x", expand=True)
+        self.recheck = ttk.Button(tools, text="Volver a revisar", style="Soft.TButton",
+                                  command=lambda: self.review(self.path), state="disabled")
+        self.recheck.pack(side="right", before=self.book)
+
+        summary = tk.Frame(self, bg="#edf5f8", padx=12, pady=8)
+        summary.pack(fill="x", padx=20, pady=(8, 12))
+        self.stats = tk.Label(summary, fg="#123950", bg="#edf5f8", anchor="w", font=("Helvetica", 11, "bold"))
+        self.stats.pack(side="left", fill="x", expand=True)
+        search_bar = tk.Frame(self)
+        search_bar.pack(fill="x", padx=20, pady=(0, 10))
+        tk.Label(search_bar, text="Buscar nombre, fila o final del IBAN", fg="#50677e").pack(side="left")
+        self.export_button = ttk.Button(search_bar, text="Guardar incidencias", command=self.export_issues,
+                                        style="Soft.TButton", state="disabled")
+        self.export_button.pack(side="right", padx=(10, 0))
+        self.query = tk.StringVar()
+        search = ttk.Entry(search_bar, textvariable=self.query, style="Form.TEntry")
+        search.pack(side="left", padx=10, expand=True, fill="x")
+        self.bind("<Control-f>", lambda _: search.focus_set())
+        self.matches = tk.Label(search_bar, fg="#50677e")
+        self.matches.pack(side="right")
+        self.only_issues = tk.BooleanVar(value=False)
+        tk.Checkbutton(summary, text="Solo incidencias", bg="#edf5f8", highlightthickness=0,
+                       variable=self.only_issues, command=self.render).pack(side="right")
+        footer = tk.Frame(self)
+        footer.pack(side="bottom", fill="x", padx=20, pady=(10, 15))
+        self.use_button = ttk.Button(footer, text="Usar este Excel", style="Main.TButton",
+                                     command=self.use_book, state="disabled")
+        self.use_button.pack(side="right")
+        ttk.Button(footer, text="Cerrar", style="Soft.TButton", command=self.destroy).pack(side="right", padx=8)
+        tk.Label(footer, text="Revisión de solo lectura. Comprueba la titularidad por separado.",
+                 fg="#50677e", wraplength=460, justify="left").pack(side="left")
+        frame = ttk.Frame(self)
+        frame.pack(fill="both", expand=True, padx=20)
+        columns = ("Fila", "Nombre", "IBAN", "Estado", "Detalle")
+        self.table = ttk.Treeview(frame, columns=columns, show="headings", selectmode="browse")
+        for col, width in zip(columns, (55, 190, 110, 108, 420)):
+            self.table.heading(col, text=col, anchor="w")
+            self.table.column(col, width=width, minwidth=width, stretch=col in ("Nombre", "Detalle"))
+        self.table.tag_configure("Error", foreground="#992f26", background="#fff1ef")
+        self.table.tag_configure("Aviso", foreground="#835008", background="#fff8e6")
+        self.table.tag_configure("Correcto", foreground="#006c65")
+        attach_scrollbars(frame, self.table)
+        self.detail = tk.Label(self, text="Selecciona una fila para leer el detalle completo.", fg="#50677e",
+                               anchor="w", justify="left", wraplength=740)
+        self.detail.pack(side="bottom", fill="x", padx=20, pady=5, before=frame)
+        self.table.bind("<<TreeviewSelect>>", self.show_detail)
+        self.notice = tk.Label(self.table, text="", wraplength=600, bg="white", fg="#50677e", justify="center")
+        self.stats.config(text="La primera hoja necesita NOMBRE e IBAN")
+        self.query.trace_add("write", lambda *_: self.render())
+        if path:
+            self.review(path)
+        else:
+            self.render()
+
+    def choose(self):
+        path = filedialog.askopenfilename(parent=self, title="Elegir base de proveedores", filetypes=[("Excel", "*.xlsx")])
+        if path:
+            self.review(path)
+
+    def create(self):
+        path = filedialog.asksaveasfilename(parent=self, title="Crear una plantilla vacía",
+                                            initialfile=DEFAULT_DB_FILE, defaultextension=".xlsx",
+                                            filetypes=[("Excel", "*.xlsx")])
+        if not path:
+            return
+        try:
+            create_accounts_template(path)
+        except FileExistsError:
+            messagebox.showwarning("El archivo ya existe", "Elige un nombre nuevo para conservar el original.", parent=self)
+            return
+        except Exception as exc:
+            messagebox.showerror("No se pudo crear la plantilla", str(exc), parent=self)
+            return
+        self.review(path)
+        messagebox.showinfo("Plantilla creada", "Rellena la primera hoja y guarda el libro. "
+                            "Después pulsa «Volver a revisar».", parent=self)
+
+    def export_issues(self):
+        path = filedialog.asksaveasfilename(parent=self, title="Guardar todas las incidencias de la revisión",
+                                            initialfile="Incidencias de cuentas.xlsx", defaultextension=".xlsx",
+                                            filetypes=[("Excel", "*.xlsx")])
+        if not path:
+            return
+        try:
+            count = export_account_issues(self.rows, path)
+        except FileExistsError:
+            messagebox.showwarning("El archivo ya existe", "Elige un nombre nuevo para conservar el original.", parent=self)
+            return
+        except Exception as exc:
+            messagebox.showerror("No se pudieron guardar las incidencias", str(exc), parent=self)
+            return
+        messagebox.showinfo("Incidencias guardadas", f"Se han guardado {count} filas con avisos o errores. "
+                            "El informe contiene nombres e IBAN enmascarados. Guárdalo en una carpeta privada.",
+                            parent=self)
+
+    def copy_clean(self):
+        try:
+            db = read_database(self.path)
+            index = AccountIndex(db)
+            duplicates = index.duplicates
+            if not duplicates:
+                self.review(self.path)
+                messagebox.showinfo("Sin repeticiones", "Ya no hay filas idénticas que quitar.", parent=self)
+                return
+            examples = "\n".join(f"Fila {index.numbers[src]} · se conserva la fila {index.numbers[dest]}"
+                                 for src, dest in list(duplicates.items())[:6])
+            if not messagebox.askyesno(
+                    "Crear copia de cuentas",
+                    f"Se omitirán {len(duplicates)} repeticiones de nombre, IBAN válido y concepto.\n{examples}\n\n"
+                    "La copia solo contendrá NOMBRE, IBAN y CONCEPTO_NORMA, además de la hoja de ayuda. "
+                    "Las cuentas o conceptos distintos se conservan. El Excel original queda intacto.\n\n"
+                    "¿Crear la copia?", parent=self):
+                return
+            path = filedialog.asksaveasfilename(parent=self, title="Guardar base depurada",
+                                                initialfile="Cuentas revisadas.xlsx", defaultextension=".xlsx",
+                                                filetypes=[("Excel", "*.xlsx")])
+            if not path:
+                return
+            write_clean_accounts(db, path)
+        except FileExistsError:
+            messagebox.showwarning("El archivo ya existe", "Elige un nombre nuevo. No se ha sobrescrito ningún libro.",
+                                   parent=self)
+            return
+        except Exception as exc:
+            messagebox.showerror("No se pudo crear la copia", str(exc), parent=self)
+            return
+        self.review(path)
+        messagebox.showinfo("Copia creada", "Comprueba las incidencias restantes en la copia. "
+                            "Pulsa «Usar este Excel» si quieres seleccionarla para el próximo análisis.", parent=self)
+
+    def review(self, path):
+        if path != self.path:
+            self.query.set("")
+            self.only_issues.set(False)
+        self.path = path
+        self.rows = []
+        self.error = ""
+        self.use_button.config(state="disabled")
+        self.export_button.config(state="disabled")
+        self.clean_button.config(state="disabled", text="Copia sin duplicados")
+        self.recheck.config(state="normal")
+        self.book.config(text=os.path.basename(path))
+        try:
+            db = read_database(path)
+            self.rows = account_review(db)
+            duplicates = len(AccountIndex(db).duplicates)
+        except Exception as exc:
+            self.stats.config(text="No se pudo leer el directorio")
+            self.error = str(exc)
+            self.render()
+            return
+        self.book.config(text=f"{os.path.basename(path)}  ·  {db.attrs['sheet']}")
+        errors = sum(r[3] == "Error" for r in self.rows)
+        warnings = sum(r[3] == "Aviso" for r in self.rows)
+        if errors or warnings:
+            self.export_button.config(state="normal")
+        self.stats.config(text=f"Filas   {len(self.rows)}      Correctas   {len(self.rows) - errors - warnings}"
+                               f"      Con errores   {errors}      Con avisos   {warnings}")
+        if duplicates:
+            self.clean_button.config(text=f"Copia sin duplicados ({duplicates})", state="normal")
+        else:
+            self.clean_button.config(text="Copia sin duplicados")
+        if self.rows:
+            self.use_button.config(state="normal")
+        self.render()
+
+    def show_detail(self, _event):
+        selected = self.table.selection()
+        if selected:
+            row = self.table.item(selected[0], "values")
+            self.detail.configure(text=f"Fila {row[0]} · {row[1]} · {row[4]}")
+
+    def render(self):
+        message = getattr(self, "error", "")
+        self.detail.configure(text="Selecciona una fila para leer el detalle completo." if self.rows else "")
+        self.table.delete(*self.table.get_children())
+        query = normalize_text(self.query.get())
+        for row in self.rows:
+            if self.only_issues.get() and row[3] == "Correcto":
+                continue
+            if query and query != str(row[0]) and query not in normalize_text(row[1] + " " + row[2]):
+                continue
+            self.table.insert("", "end", values=row, tags=(row[3],))
+        visible = len(self.table.get_children())
+        self.matches.configure(text=f"{visible} de {len(self.rows)} filas")
+        if visible:
+            self.notice.place_forget()
+            return
+        if not message:
+            if self.rows and query:
+                message = "Sin coincidencias. Comprueba la búsqueda y el filtro de incidencias."
+            elif self.rows:
+                message = "No hay incidencias en las cuentas revisadas."
+            elif self.path:
+                message = "El libro está vacío. Añade un titular por fila a partir de la fila 2."
+            else:
+                message = ("Elige tu Excel o crea una plantilla vacía.\n"
+                           "La primera fila debe contener NOMBRE e IBAN. CONCEPTO_NORMA es opcional.")
+        self.notice.config(text=message)
+        self.notice.place(relx=.5, rely=.55, anchor="center")
+
+    def use_book(self):
+        self.select(self.path)
+        self.destroy()
+
+
 class RemesaApp:
     # Columnas que se pueden editar directamente en la tabla
     EDITABLE_COLUMNS = ("nombre_db", "iban", "importe", "concepto")
+
+    @property
+    def loaded_db_df(self):
+        return self._database
+
+    @loaded_db_df.setter
+    def loaded_db_df(self, database):
+        # La aplicación reemplaza la base completa al cargarla o guardar cambios.
+        self._database = database
+        self.directory = AccountIndex(database) if database is not None else None
 
     def __init__(self, root):
         self.root = root
@@ -1489,18 +1774,21 @@ class RemesaApp:
             mark.create_polygon(0, y, 23, y, 23, y-5, 35, y+5, 23, y+15, 23, y+10, 0, y+10,
                                 fill=color)
         label(header, "RemesaPro", (family, 16, "bold"), "white").pack(side="left")
-        self.version_label = label(header, f"CIEE   /   v{APP_VERSION}", (family, 9), "#b0c9df")
+        version = f"v{APP_VERSION}" if getattr(sys, "frozen", False) else "Edición local"
+        self.version_label = label(header, f"CIEE   /   {version}", (family, 9), "#b0c9df")
         self.version_label.pack(side="left", padx=16)
         self.settings = button(header, "Configuración", self.open_sepa_config, "Nav")
         self.settings.pack(side="right")
-        self.btn_update = button(header, "Buscar actualizaciones", self.check_updates_manual, "Nav")
+        self.btn_accounts = button(header, "Revisar cuentas", self.open_accounts, "Nav")
+        self.btn_accounts.pack(side="right", padx=(8, 8))
+        self.btn_update = button(header, "Actualizaciones", self.check_updates_manual, "Nav")
         self.btn_update.pack(side="right", padx=8)
 
         inputs = panel()
         self.folder_var = tk.StringVar(value=self.config.get("last_folder", ""))
         self.db_var = tk.StringVar(value=self.config.get("last_db", ""))
         self.sepa_date_var = tk.StringVar(value=datetime.now().strftime("%d/%m/%Y"))
-        self.input_controls = [self.settings, self.btn_update]
+        self.input_controls = [self.settings, self.btn_update, self.btn_accounts]
         self.path_entries = []
         for col, (title, var, action) in enumerate([
             ("Carpeta de gastos · PDF y Excel", self.folder_var, self.select_folder),
@@ -1553,16 +1841,16 @@ class RemesaApp:
         bar.pack(fill="x")
         self.view = "all"
         self.filters = {}
-        for key in ("all", "paid", "issues", "duplicates"):
+        for key in ("all", "paid", "issues", "duplicates", "requests"):
             btn = button(bar, "", lambda k=key: self._filter(k))
             btn.pack(side="left", padx=(0, 5))
             self.filters[key] = btn
         self.search_var = tk.StringVar()
+        label(bar, "Buscar", color=muted).pack(side="left", padx=(6, 0))
         self.clear = button(bar, "Limpiar", self._reset_view)
         self.clear.pack(side="right")
         self.search_entry = ttk.Entry(bar, textvariable=self.search_var, width=12, font=normal, style="Input.TEntry")
         self.search_entry.pack(side="right", fill="x", expand=True, padx=7)
-        label(bar, "Buscar", color=muted).pack(side="right", padx=(10, 0))
         self.search_var.trace_add("write", lambda *_: self.refresh_table(persist=False))
         root.bind("<Control-f>", self._focus_search)
         if platform.system() == "Darwin":
@@ -1601,7 +1889,8 @@ class RemesaApp:
 
     def _reset_view(self):
         self._commit_edit()
-        self.view = "all"
+        only_requests = self.current_results and all(is_request(r) for r in self.current_results)
+        self.view = "requests" if only_requests else "all"
         self.search_var.set("")
 
     def _sort_table(self, col):
@@ -1612,10 +1901,10 @@ class RemesaApp:
         col_key = {
             "archivo":    lambda r: r['FILENAME'].lower(),
             "nombre_db":  lambda r: r['NOMBRE'].lower(),
-            "iban":       lambda r: r['IBAN'].lower(),
+            "iban":       lambda r: r["INFORME"].get("fecha", "") if is_request(r) else r["IBAN"].lower(),
             "importe":    lambda r: r['IMPORTE'],
             "concepto":   lambda r: clean_db_value(r.get('CONCEPTO_NORMA')).lower(),
-            "estado":     lambda r: ("OK", "SIN IMPORTE", "AMBIGUO", "IBAN NO VÁLIDO", "ERROR").index(payment_issue(r)[0]),
+            "estado":     lambda r: r["INFORME"].get("estado", "") if is_request(r) else payment_issue(r)[0],
         }
         if self._sort_col == col:
             self._sort_reverse = not self._sort_reverse
@@ -1629,7 +1918,9 @@ class RemesaApp:
         self.refresh_table(selected=[i for i, row in enumerate(self.current_results) if id(row) in selected])
 
     def _update_headings(self):
-        for c, label in zip(self.tree["columns"][1:], ("Archivo", "Proveedor", "IBAN", "Importe (€)", "Concepto", "Estado")):
+        labels = (("Archivo", "Solicitante", "Fecha", "Solicitado", "Descripción", "Estado")
+                  if self.view == "requests" else ("Archivo", "Proveedor", "IBAN", "Importe (€)", "Concepto", "Estado"))
+        for c, label in zip(self.tree["columns"][1:], labels):
             arrow = (" ▼" if self._sort_reverse else " ▲") if c == self._sort_col else ""
             self.tree.heading(c, text=label + arrow, anchor="e" if c == "importe" else "w",
                               command=lambda key=c: self._sort_table(key))
@@ -1738,9 +2029,10 @@ class RemesaApp:
             serializable = []
             for r in self.current_results:
                 entry = dict(r)
-                # Convert AMBIGUOUS_CANDIDATES tuples to lists for JSON
+                # Las cuentas sugeridas se leen de nuevo al restaurar la sesión.
                 if entry.get('AMBIGUOUS_CANDIDATES'):
-                    entry['AMBIGUOUS_CANDIDATES'] = [list(c) for c in entry['AMBIGUOUS_CANDIDATES']]
+                    names = dict.fromkeys(c[0] for c in entry['AMBIGUOUS_CANDIDATES'])
+                    entry['AMBIGUOUS_CANDIDATES'] = [[name, ""] for name in names]
                 serializable.append(entry)
             session = {
                 'saved_at': datetime.now().strftime("%d/%m/%Y %H:%M"),
@@ -1794,9 +2086,15 @@ class RemesaApp:
 
         # Restore results (convert AMBIGUOUS_CANDIDATES back to list of tuples)
         for r in results:
+            if not r.get("INFORME") and r.get("FILENAME", "").lower().endswith((".pdf", ".xlsx")):
+                r["INFORME"] = {"tipo": "Sesión anterior", "estado": "REANALIZAR",
+                                "importe": r.get("IMPORTE", 0.0),
+                                "motivo": "Vuelve a analizar el documento para comprobar el saldo"}
             if r.get('AMBIGUOUS_CANDIDATES'):
                 r['AMBIGUOUS_CANDIDATES'] = [tuple(c) for c in r['AMBIGUOUS_CANDIDATES']]
         self.current_results = results
+        if results and all(is_request(r) for r in results):
+            self.view = "requests"
         self.source = (folder, db)
 
         # Try to reload the DB so edits/additions still work
@@ -1811,6 +2109,12 @@ class RemesaApp:
             self.folder_var.set(f)
             self.path_entries[0].xview_moveto(1)
 
+    def open_accounts(self):
+        def select(path):
+            self.db_var.set(path)
+            self.path_entries[1].xview_moveto(1)
+        AccountsDialog(self.root, self.db_var.get().strip(), select)
+
     def select_db(self):
         f = filedialog.askopenfilename(title="Selecciona Base de Datos", filetypes=[("Excel Files", "*.xlsx")], initialdir=os.path.dirname(self.config.get("last_db", ".")))
         if f:
@@ -1821,6 +2125,9 @@ class RemesaApp:
         item_id = self.tree.identify_row(event.y)
         if not item_id:
             return
+        if self.view == "requests":
+            self._open_row_dialog(self._row_index(item_id))
+            return "break"
         if item_id not in self.tree.selection():
             self.tree.selection_set(item_id)
         self.tree.focus(item_id)
@@ -1838,10 +2145,12 @@ class RemesaApp:
 
     def _open_row_dialog(self, index):
         result_item = self.current_results[index]
-        if result_item.get('AMBIGUOUS_CANDIDATES'):
+        if review_only(result_item.get("INFORME")):
+            ReadOnlyDialog(self.root, result_item)
+        elif result_item.get('AMBIGUOUS_CANDIDATES'):
             self.show_ambiguity_resolver(result_item)
         else:
-            EditDialog(self.root, result_item, self.loaded_db_df, self.on_edit_save)
+            EditDialog(self.root, result_item, self.loaded_db_df, self.on_edit_save, directory=self.directory)
 
     def _snapshot(self):
         # Los candidatos son de solo lectura y se sustituyen al resolver una fila.
@@ -1849,7 +2158,7 @@ class RemesaApp:
 
     def undo(self, event=None):
         """Restaura la última edición local, sin tocar el libro ni archivos exportados."""
-        if self.busy or self.undo_state is None:
+        if self.busy or self.undo_state is None or self.view == "requests":
             return "break"
         self._close_editor()
         self.current_results, self.undo_state = self.undo_state, None
@@ -1862,6 +2171,8 @@ class RemesaApp:
         return "break"
 
     def _delete_selected_row(self):
+        if self.view == "requests":
+            return
         indices = sorted(set(self._selected_indices()), reverse=True)
         if not indices:
             return
@@ -1885,7 +2196,7 @@ class RemesaApp:
         column_name = self._column_name(self.tree.identify_column(event.x))
 
         # Doble clic en Nombre/IBAN/Importe/Concepto → edición directa en la tabla
-        if column_name in self.EDITABLE_COLUMNS:
+        if self.view != "requests" and column_name in self.EDITABLE_COLUMNS:
             self.tree.selection_set(item_id)
             self.tree.focus(item_id)
             self._focus_column = column_name
@@ -1900,37 +2211,51 @@ class RemesaApp:
 
     
     def show_ambiguity_resolver(self, result_item):
-        candidates = result_item['AMBIGUOUS_CANDIDATES']
-        
-        def on_select(name, iban):
+        candidates = result_item["AMBIGUOUS_CANDIDATES"]
+        directory = self.directory
+        options = directory.choices(name for name, _ in candidates) if directory else []
+        if not options:
+            EditDialog(self.root, result_item, self.loaded_db_df, self.on_edit_save, directory=self.directory)
+            return
+
+        def on_select(name, iban, concept, number):
             self.undo_state = self._snapshot()
-            # Update the result item
-            result_item['NOMBRE'] = name
-            result_item['IBAN'] = iban
-            result_item['AMBIGUOUS_CANDIDATES'] = None  # Clear ambiguity
-            
-            # Also update concept from DB
-            if self.loaded_db_df is not None:
-                match = self.loaded_db_df[(self.loaded_db_df["NOMBRE"] == name) &
-                                          (self.loaded_db_df["IBAN"].map(normalize_iban) == normalize_iban(iban))]
-                if not match.empty:
-                    db_concept = clean_db_value(match.iloc[0].get('CONCEPTO_NORMA'))
-                    if db_concept:
-                        result_item['CONCEPTO_NORMA'] = db_concept
-                        result_item['CONCEPTO_ORIGEN'] = CONCEPT_FROM_DB
-            
-            # Refresh table
+            result_item.update(NOMBRE=name, IBAN=iban, AMBIGUOUS_CANDIDATES=None, FILA_CUENTA=number)
+            if concept:
+                result_item["CONCEPTO_NORMA"] = concept
+                result_item["CONCEPTO_ORIGEN"] = CONCEPT_FROM_DB
+            elif result_item.get("CONCEPTO_ORIGEN") == CONCEPT_FROM_DB:
+                result_item["CONCEPTO_NORMA"] = default_for_record(result_item, self.config)
+                result_item["CONCEPTO_ORIGEN"] = CONCEPT_AUTO
+            review_account(result_item, directory)
+            if result_item.get("REFERENCIA_CUENTA"):
+                result_item["CUENTA_VERIFICADA"] = result_item["REFERENCIA_CUENTA"]
             self.refresh_table()
-        
+
         def on_manual_edit():
-            # Open the manual edit dialog instead
-            EditDialog(self.root, result_item, self.loaded_db_df, self.on_edit_save)
-        
-        AmbiguityResolverDialog(self.root, candidates, on_select, on_manual_edit)
+            EditDialog(self.root, result_item, self.loaded_db_df, self.on_edit_save, directory=self.directory)
+
+        warnings = []
+        for name, iban, _, _ in options:
+            owners = directory.by_iban.get(iban, set()) - {provider_key(name)}
+            if owners:
+                others = [n for n, other, _, _ in directory.choices(sorted(owners)) if other == iban]
+                if "" in owners:
+                    others.append("una fila sin nombre")
+                shared = ", ".join(dict.fromkeys(others[:4]))
+                warnings.append("Cuenta compartida. También figura con " + shared + ". Verifica la titularidad.")
+            else:
+                warnings.append("")
+        original = reported_name(result_item) or result_item["NOMBRE"].removeprefix("REVISAR: ")
+        detail = f"{result_item['FILENAME']}  ·  Nombre de origen  ·  {original}"
+        if any(warnings):
+            detail += "\nHay una cuenta compartida con otro titular. Compruébala antes de elegir."
+        AmbiguityResolverDialog(self.root, options, on_select, on_manual_edit, explanation=detail, warnings=warnings)
 
     def on_edit_save(self, original, updated_item, add_to_db):
         if original != updated_item:
             self.undo_state = self._snapshot()
+            original.clear()
             original.update(updated_item)
         if add_to_db and self.loaded_db_df is not None:
             self.save_new_db_entry(updated_item['NOMBRE'], updated_item['IBAN'])
@@ -1942,36 +2267,22 @@ class RemesaApp:
         """Avisa (sin bloquear) de los IBAN incorrectos que haya en la base de datos."""
         if self.loaded_db_df is None:
             return
-        wrong = []
-        for _, row in self.loaded_db_df.iterrows():
-            iban = clean_db_value(row.get('IBAN'))
-            name = clean_db_value(row.get('NOMBRE'))
-            if not name:
-                continue
-            reason = iban_error(iban)
-            if reason:
-                wrong.append(f"• {name}: {reason}")
-        if not wrong:
+        issues = [r for r in account_review(self.loaded_db_df) if r[3] != "Correcto"]
+        if not issues:
             return
-        shown = "\n".join(wrong[:12])
-        if len(wrong) > 12:
-            shown += f"\n… y {len(wrong) - 12} más"
+        detail = "\n".join(f"Fila {r[0]} · {r[4]}" for r in issues[:5])
         messagebox.showwarning(
-            "IBAN incorrectos en la base de datos",
-            f"{len(wrong)} proveedor(es) de la base de datos tienen un IBAN que el banco "
-            f"rechazaría:\n\n{shown}\n\n"
-            "Sus líneas aparecerán marcadas y no se incluirán en el fichero SEPA.",
+            "Revisar cuentas",
+            f"Hay {len(issues)} fila(s) con incidencias en la base de proveedores.\n\n{detail}\n\n"
+            "Pulsa «Revisar cuentas» para ver el detalle. Las cuentas en conflicto requieren selección manual.",
             parent=self.root)
 
     def save_new_db_entry(self, name, iban):
         reason = iban_error(iban)
-        if reason and not messagebox.askyesno(
-            "IBAN no válido",
-            f"El IBAN de «{name}» no es válido: {reason}.\n\n"
-            "¿Guardarlo igualmente en la base de datos?",
-            parent=self.root):
+        if reason or not name.strip():
+            messagebox.showerror("Cuenta no guardada", reason or "Falta el nombre del proveedor.", parent=self.root)
             return
-        existing = find_db_row(self.loaded_db_df, name)
+        existing = self.directory.unique(name) if self.directory else None
         previous = None if existing is None else clean_db_value(existing.get("IBAN"))
         if previous is not None:
             if normalize_iban(previous) == normalize_iban(iban):
@@ -1998,6 +2309,7 @@ class RemesaApp:
             return []
 
         updates = {}
+        conflicting = set()
         for r in self.current_results:
             if not is_payable(r) or r.get('CONCEPTO_ORIGEN') != CONCEPT_MANUAL:
                 continue
@@ -2005,15 +2317,18 @@ class RemesaApp:
             nombre = clean_db_value(r.get('NOMBRE'))
             if not concepto or not nombre:
                 continue
-            row = find_db_row(self.loaded_db_df, nombre)
-            if row is None:
+            row = self.directory.unique(nombre)
+            if row is None or normalize_iban(row.get("IBAN")) != normalize_iban(r.get("IBAN")):
                 continue  # proveedor que no está en la BD: se añade desde el diálogo de edición
             actual = clean_db_value(row.get('CONCEPTO_NORMA'))
             if actual == concepto:
                 continue
-            # La última línea editada de un mismo proveedor es la que manda
-            updates[normalize_text(nombre)] = (clean_db_value(row.get('NOMBRE')), concepto, actual)
-        return list(updates.values())
+            key = provider_key(nombre)
+            if key in updates and updates[key][1] != concepto:
+                conflicting.add(key)
+            updates[key] = (clean_db_value(row.get('NOMBRE')), concepto, actual)
+        # Conceptos particulares diferentes para el mismo proveedor no cambian su valor habitual.
+        return [change for key, change in updates.items() if key not in conflicting]
 
     def _confirm_concept_updates(self, updates):
         detail = "\n".join(
@@ -2056,9 +2371,9 @@ class RemesaApp:
         if not self._write_concepts_to_db(updates):
             return
 
-        guardados = {normalize_text(nombre) for nombre, _c, _a in updates}
+        guardados = {provider_key(nombre) for nombre, _c, _a in updates}
         for r in self.current_results:
-            if normalize_text(clean_db_value(r.get('NOMBRE'))) in guardados:
+            if provider_key(clean_db_value(r.get('NOMBRE'))) in guardados:
                 r['CONCEPTO_ORIGEN'] = CONCEPT_FROM_DB
         self.save_session()
         self.lbl_status.config(text=f"{len(updates)} concepto(s) guardado(s) en la base de datos.")
@@ -2147,16 +2462,24 @@ class RemesaApp:
         self._close_editor()
         self.tree.delete(*self.tree.get_children())
         self._item_by_index = {}
+        self._update_headings()
         self.lbl_hint.config(text=self.HINT_TEXT, foreground="#50677e")
         rows = [] if self.busy else self.current_results
+        if self.directory is not None and rows:
+            for record in rows:
+                review_account(record, self.directory)
         duplicates = {id(r) for _, group in find_duplicate_payments(rows) for r in group}
         search = normalize_text(self.search_var.get())
+        requests = sum(1 for r in rows if is_request(r))
+        expenses = len(rows) - requests
         paid = []
         for idx, r in enumerate(rows):
             status, tag, problem, _ = payment_issue(r)
             duplicate = id(r) in duplicates
             if not problem:
                 paid.append(r)
+            if (self.view == "requests") != is_request(r):
+                continue
             if ((self.view == "issues" and not problem) or
                     (self.view == "paid" and problem) or
                     (self.view == "duplicates" and not duplicate)):
@@ -2164,7 +2487,17 @@ class RemesaApp:
             if duplicate:
                 status, tag = "POSIBLE DUPLICADO", "warn"
             amount = format_euros(r["IMPORTE"])
-            values = (r["FILENAME"], r["NOMBRE"], r["IBAN"], amount, r.get("CONCEPTO_NORMA", ""), status)
+            report = r.get("INFORME") or {}
+            if report.get("estado") and not report.get("confirmable"):
+                amount = "—"
+            if is_request(r):
+                amount = (f"{format_euros(report['peticion'])} {report['moneda']}"
+                          if "peticion" in report else "—")
+                values = (r["FILENAME"], report.get("nombre", ""), report.get("fecha", ""), amount,
+                          report.get("descripcion", ""), report.get("estado", "PETICIÓN"))
+                tag = "ok" if report.get("estado") == "PETICIÓN" else "warn"
+            else:
+                values = (r["FILENAME"], r["NOMBRE"], r["IBAN"], amount, r.get("CONCEPTO_NORMA", ""), status)
             if search:
                 haystack = normalize_text(" ".join(map(str, values)))
                 if (search not in haystack and search not in f"{r['IMPORTE']:.2f}"
@@ -2179,29 +2512,37 @@ class RemesaApp:
         self.duplicate_ids = duplicates
         self._select_indices(previous_selection)
         for key, title, count in [
-            ("all", "Todos", len(rows)), ("paid", "En SEPA", len(paid)),
-            ("issues", "Incidencias", len(rows) - len(paid)),
-            ("duplicates", "Duplicados", len(duplicates)),
+            ("all", "Gastos", expenses), ("paid", "En SEPA", len(paid)),
+            ("issues", "Incidencias", expenses - len(paid)),
+            ("duplicates", "Duplicados", len(duplicates)), ("requests", "Peticiones", requests),
         ]:
             self.filters[key].configure(text=f"{title}  {count}",
                                         style="Active.TButton" if self.view == key else "Soft.TButton")
         for control in [*self.input_controls, *self.filters.values(), self.search_entry, self.clear]:
             control.configure(state="disabled" if self.busy else "normal")
-        self.undo_button.configure(state="normal" if not self.busy and self.undo_state is not None else "disabled")
+        can_undo = self.view != "requests" and not self.busy and self.undo_state is not None
+        self.undo_button.configure(state="normal" if can_undo else "disabled")
+        if self.view == "requests":
+            self.lbl_hint.config(text="Solo consulta   ·   Doble clic para ver la petición")
         self.btn_save.configure(state="normal" if rows else "disabled")
         for btn in (self.btn_sepa, self.btn_sepa_preview):
-            btn.configure(state="normal" if paid else "disabled")
+            btn.configure(state="normal" if paid and self.view != "requests" else "disabled")
         self.total_label.config(text=f"{format_euros(payment_total(paid))} €")
         self.count_label.config(text=f"Total SEPA  ·  {len(paid)} transferencia{'s' if len(paid) != 1 else ''}")
         visible = len(self._item_by_index)
-        status = f"{visible} de {len(rows)} registros"
-        if visible < len(rows):
+        size = requests if self.view == "requests" else expenses
+        status = f"{visible} de {size} registros"
+        if self.view == "requests":
+            status += "   ·   Fuera de la remesa SEPA"
+        elif visible < size:
             status += "   ·   El filtro no limita la exportación"
         self.lbl_status.config(text="Analizando archivos…" if self.busy else status)
         if visible:
             self.empty.place_forget()
         else:
-            title, detail = ("Sin coincidencias", "Pulsa Limpiar para mostrar todos los registros.")
+            title, detail = ("Sin coincidencias", "Pulsa Limpiar para volver a la lista de gastos.")
+            if self.view == "requests" and not requests:
+                title, detail = ("Sin peticiones de fondos", "Las solicitudes de anticipos se revisan aquí por separado.")
             if not rows:
                 title, detail = ("Prepara tu remesa", "Elige la carpeta de gastos y la base de proveedores. Después, pulsa Analizar archivos.")
             if self.busy:
@@ -2261,8 +2602,18 @@ class RemesaApp:
     def _on_tree_select(self, event=None):
         """Explica junto a la búsqueda por qué la línea seleccionada no se puede pagar."""
         indices = self._selected_indices()
+        if self.view == "requests":
+            self.lbl_hint.config(text="Solo consulta   ·   Doble clic para ver la petición", foreground="#50677e")
+            return
         if len(indices) == 1:
             _status, _tag, is_problem, reason = payment_issue(self.current_results[indices[0]])
+            report = self.current_results[indices[0]].get("INFORME")
+            if (report and not is_problem and report.get("reembolso") is not None
+                    and id(self.current_results[indices[0]]) not in self.duplicate_ids):
+                self.lbl_hint.config(text=f"Gastos {format_euros(report['gastos'])} €  ·  "
+                                          f"Anticipo {format_euros(report['anticipo'])} €  ·  "
+                                          f"Reembolso {format_euros(report['reembolso'])} €", foreground="#006c65")
+                return
             if id(self.current_results[indices[0]]) in self.duplicate_ids:
                 self.lbl_hint.config(text="Mismo IBAN e importe. Cada fila se pagará por separado.", foreground="#835008")
                 return
@@ -2288,8 +2639,13 @@ class RemesaApp:
 
     def _fill_from_db(self, record, name):
         """Rellena IBAN y concepto si el nombre existe tal cual en la BD."""
-        row = find_db_row(self.loaded_db_df, name)
+        row = self.directory.unique(name) if self.directory else None
         if row is None:
+            if self.loaded_db_df is not None:
+                choices = self.directory.choices([name])
+                if choices:
+                    record["AMBIGUOUS_CANDIDATES"] = list(dict.fromkeys((n, iban) for n, iban, _, _ in choices))
+                    record["IBAN"] = "AMBIGUO"
             return False
         record["IBAN"] = clean_db_value(row.get("IBAN"))
         concepto = clean_db_value(row.get('CONCEPTO_NORMA'))
@@ -2315,15 +2671,17 @@ class RemesaApp:
         if not (0 <= index < len(self.current_results)):
             return False
         record = self.current_results[index]
+        if review_only(record.get("INFORME")):
+            return False
         value = str(value).strip()
 
         if column_name == "nombre_db":
             if not value or value == record['NOMBRE']:
                 return False
-            if normalize_text(value) != normalize_text(record["NOMBRE"]):
+            if provider_key(value) != provider_key(record["NOMBRE"]):
                 record["IBAN"] = ""
                 if record.get("CONCEPTO_ORIGEN") == CONCEPT_FROM_DB:
-                    record["CONCEPTO_NORMA"] = build_default_concept(record["FILENAME"], self.config)
+                    record["CONCEPTO_NORMA"] = default_for_record(record, self.config)
                     record["CONCEPTO_ORIGEN"] = CONCEPT_AUTO
             record['NOMBRE'] = value
             record['AMBIGUOUS_CANDIDATES'] = None
@@ -2344,6 +2702,9 @@ class RemesaApp:
                 amount = manual_amount(value)
             except (ValueError, TypeError):
                 self.lbl_status.config(text=f"Importe no válido: {value}")
+                return False
+            if record.get("INFORME") and amount != record["INFORME"].get("importe"):
+                self.lbl_status.configure(text="El importe debe coincidir con el saldo del informe.")
                 return False
             if amount == record['IMPORTE']:
                 return False
@@ -2367,6 +2728,10 @@ class RemesaApp:
         if index is None:
             return
         self._close_editor()
+        report = self.current_results[index].get("INFORME")
+        if review_only(report) or (column_name == "importe" and report):
+            self._open_row_dialog(index)
+            return
 
         self.tree.see(item_id)
         self.tree.update_idletasks()
@@ -2454,6 +2819,8 @@ class RemesaApp:
     def _edit_neighbour(self, index, column_name, step):
         """Salta a la celda editable anterior/siguiente de la misma fila."""
         columns = list(self.EDITABLE_COLUMNS)
+        if self.current_results[index].get("INFORME"):
+            columns.remove("importe")
         position = columns.index(column_name) + step
         if not (0 <= position < len(columns)):
             return
@@ -2499,6 +2866,8 @@ class RemesaApp:
 
     def _paste_cells(self, event=None):
         """Ctrl+V: pega en la columna activa; admite varias filas/columnas desde Excel."""
+        if self.view == "requests":
+            return "break"
         text = self._clipboard_get()
         if not text:
             return "break"
@@ -2516,7 +2885,12 @@ class RemesaApp:
         if len(lines) == 1 and "\t" not in lines[0] and len(items) > 1:
             lines = lines * len(items)
 
-        targets = items if len(lines) <= len(items) else self._rows_from(items[0], len(lines))
+        targets = items[:len(lines)] if len(lines) <= len(items) else self._rows_from(items[0], len(lines))
+        if (len(targets) < len(lines) or
+                any(review_only(self.current_results[self._row_index(item)].get("INFORME")) for item in targets)):
+            messagebox.showwarning("No se ha pegado ningún cambio",
+                                   "Comprueba el número de filas y selecciona solo gastos editables.", parent=self.root)
+            return "break"
         columns = list(self.tree["columns"])
         start = columns.index(self._focus_column if self._focus_column in self.EDITABLE_COLUMNS else "nombre_db")
 
@@ -2533,9 +2907,13 @@ class RemesaApp:
                 column_name = columns[position]
                 if column_name == "importe":
                     try:
-                        manual_amount(cell)
+                        amount = manual_amount(cell)
+                        report = self.current_results[index].get("INFORME")
+                        if report and amount != report.get("importe"):
+                            raise ValueError("El importe debe coincidir con el saldo del informe.")
                     except ValueError as exc:
                         self.current_results = before
+                        self.refresh_table(persist=False)
                         messagebox.showerror("No se ha pegado ningún cambio", str(exc), parent=self.root)
                         return "break"
                 if column_name in self.EDITABLE_COLUMNS and self._apply_cell_value(index, column_name, cell):
@@ -2559,6 +2937,8 @@ class RemesaApp:
 
     def _copy_provider(self, event=None):
         """Ctrl+Mayús+C: copia el proveedor completo (nombre + IBAN + concepto)."""
+        if self.view == "requests":
+            return "break"
         items = self._selected_items()
         index = self._row_index(items[0]) if items else None
         if index is None:
@@ -2580,21 +2960,23 @@ class RemesaApp:
 
     def _paste_provider(self, event=None):
         """Ctrl+Mayús+V: aplica el proveedor copiado a todas las filas seleccionadas."""
-        provider = self._provider_clipboard
-        if not provider:
-            parts = self._clipboard_get().split("\t")
-            if len(parts) >= 2:
-                provider = {
-                    'NOMBRE': parts[0].strip(),
-                    'IBAN': parts[1].strip(),
-                    'CONCEPTO_NORMA': parts[2].strip() if len(parts) > 2 else '',
-                }
-        if not provider or not provider.get('NOMBRE'):
-            self.lbl_status.config(text="No hay ningún proveedor copiado (usa Ctrl+Mayús+C).")
+        if self.view == "requests":
             return "break"
+        # No reutilizar un proveedor anterior si se ha copiado otro dato desde Excel.
+        lines = self._clipboard_get().rstrip("\r\n").splitlines()
+        parts = [part.strip() for part in lines[0].split("\t")] if len(lines) == 1 else []
+        if len(parts) not in (2, 3) or not parts[0] or iban_error(parts[1]):
+            self.lbl_status.config(text="Copia una sola fila con nombre, IBAN válido y concepto opcional.")
+            return "break"
+        provider = {"NOMBRE": parts[0], "IBAN": parts[1], "CONCEPTO_NORMA": parts[2] if len(parts) == 3 else ""}
+        if self._provider_clipboard and all(self._provider_clipboard.get(k) == v for k, v in provider.items()):
+            provider = self._provider_clipboard
 
         indices = self._selected_indices()
         if not indices:
+            return "break"
+        if any(review_only(self.current_results[i].get("INFORME")) for i in indices):
+            messagebox.showwarning("Proveedor sin aplicar", "Selecciona solo gastos editables.", parent=self.root)
             return "break"
         self.undo_state = self._snapshot()
         for index in indices:
@@ -2604,6 +2986,9 @@ class RemesaApp:
             if provider.get('CONCEPTO_NORMA'):
                 record['CONCEPTO_NORMA'] = provider['CONCEPTO_NORMA']
                 record['CONCEPTO_ORIGEN'] = provider.get('CONCEPTO_ORIGEN', CONCEPT_MANUAL)
+            else:
+                record["CONCEPTO_NORMA"] = default_for_record(record, self.config)
+                record["CONCEPTO_ORIGEN"] = CONCEPT_AUTO
             record['AMBIGUOUS_CANDIDATES'] = None
         self.refresh_table()
         self._select_indices(indices)
@@ -2614,6 +2999,8 @@ class RemesaApp:
         if self.busy or self._commit_edit() is False or not self.current_results:
             return
         try:
+            if any(is_payable(r) for r in self.current_results) and not self._confirm_accounts():
+                return
             output_file = save_to_excel(self.current_results, TEMPLATE_FILE, OUTPUT_PREFIX)
             if output_file:
                 messagebox.showinfo("Excel guardado", f"Guardado:\n{os.path.abspath(output_file)}")
@@ -2638,6 +3025,8 @@ class RemesaApp:
         """Resume las líneas que se quedan fuera del fichero y pide confirmación."""
         problems = {}
         for r in self.current_results:
+            if is_request(r):
+                continue
             status_text, _tag, is_problem, _reason = payment_issue(r)
             if is_problem:
                 problems.setdefault(status_text, []).append(r['FILENAME'])
@@ -2669,10 +3058,42 @@ class RemesaApp:
             "¿Pagos duplicados?",
             "Hay líneas con el mismo IBAN y el mismo importe, y se pagarían por separado:\n\n"
             f"{detail}\n\n¿Continuar de todas formas?",
+            default="no", parent=self.root)
+
+    def _confirm_accounts(self):
+        """Contrasta las órdenes con el directorio actual, sin reescribir ningún IBAN."""
+        if not self.source or not self.source[1]:
+            return True
+        try:
+            db = read_database(self.source[1])
+        except Exception as exc:
+            messagebox.showerror("Falta comprobar las cuentas",
+                                 f"No se ha podido abrir la base de este análisis.\n{exc}\n\n"
+                                 "Comprueba la ruta original o vuelve a analizar con el Excel correcto.", parent=self.root)
+            return False
+        self.loaded_db_df = db
+        alerts = account_differences(self.current_results, db, index=self.directory)
+        if not alerts:
+            for row in self.current_results:
+                if is_payable(row):
+                    review_account(row, self.directory)
+            return True
+        self.refresh_table()
+        self.search_var.set("")
+        self._filter("issues")
+        detail = "\n".join(alerts[:8])
+        if len(alerts) > 8:
+            detail += f"\n… y {len(alerts)-8} más"
+        messagebox.showwarning(
+            "Han cambiado las cuentas",
+            f"Hay {len(alerts)} pago(s) que debes volver a verificar.\n\n{detail}\n\n"
+            "No se ha generado el XML ni se ha sustituido ningún IBAN. Revisa las incidencias.",
             parent=self.root)
+        return False
 
     def _sepa_checks_ok(self):
-        return self._check_sepa_config() and self._confirm_excluded_rows() and self._confirm_duplicates()
+        return (self._check_sepa_config() and self._confirm_excluded_rows()
+                and self._confirm_duplicates() and self._confirm_accounts())
 
     def _execution_date(self):
         try:
@@ -2685,7 +3106,7 @@ class RemesaApp:
             return None
 
     def generate_sepa(self):
-        if self.busy or self._commit_edit() is False or not self.current_results:
+        if self.busy or self.view == "requests" or self._commit_edit() is False or not self.current_results:
             return
 
         exec_date = self._execution_date()
@@ -2711,10 +3132,10 @@ class RemesaApp:
             messagebox.showerror("Error SEPA", f"Error generando XML: {e}")
 
     def preview_sepa(self):
-        if self.busy or self._commit_edit() is False or not self.current_results:
+        if self.busy or self.view == "requests" or self._commit_edit() is False or not self.current_results:
             return
         exec_date = self._execution_date()
-        if not exec_date or not self._check_sepa_config():
+        if not exec_date or not self._check_sepa_config() or not self._confirm_accounts():
             return
         try:
             xml_content = build_sepa_xml(self.current_results, self.config, exec_date)
@@ -2738,27 +3159,6 @@ class RemesaApp:
 
 # --- Logic ---
 
-REQUIRED_DB_COLUMNS = {'NOMBRE', 'IBAN'}
-
-def _validate_db_schema(df):
-    """Returns missing required columns, or empty set if schema is valid."""
-    return REQUIRED_DB_COLUMNS - set(df.columns)
-
-def read_database(db_path):
-    try:
-        df = pd.read_excel(db_path, engine="openpyxl")
-    except PermissionError:
-        import shutil
-        with tempfile.TemporaryDirectory() as directory:
-            copy = shutil.copyfile(db_path, os.path.join(directory, "proveedores.xlsx"))
-            df = pd.read_excel(copy, engine="openpyxl")
-    df.columns = [str(c).strip() for c in df.columns]
-    missing = _validate_db_schema(df)
-    if missing:
-        raise ValueError("Faltan columnas en la base de proveedores: " + ", ".join(sorted(missing)))
-    return df
-
-
 def load_database(db_path):
     try:
         return read_database(db_path)
@@ -2767,18 +3167,25 @@ def load_database(db_path):
         return None
 
 
-def extract_info_from_excel(xlsx_path, db_df):
+def extract_info_from_excel(xlsx_path, db_df, *, metadata=None, directory=None):
     """Extract provider name and total amount from Excel expense report template.
     Template structure: Name in C2, Grand Total in J56 ('Cantidad total' label in H56).
     """
     try:
         wb = openpyxl.load_workbook(xlsx_path, data_only=True)
         ws = wb.active
+        # También puede haber copias de la base o de una remesa anterior en la carpeta.
+        header = {str(c.value).strip().upper() for c in wb.worksheets[0][1]}
+        if ({"NOMBRE", "IBAN"}.issubset(header) or
+                (wb.worksheets[0].title == "Peticiones" and "SOLICITADO" in header) or
+                (wb.worksheets[0].title == REVIEW_SHEET and "FINAL DEL IBAN" in header)):
+            return None, 0.0, "DIRECTORIO", None
 
         # 1. Amount: Fixed cell J56 (standard template)
         amount = 0.0
+        amount_cell = ws["J56"]
         try:
-            amount = parse_amount(ws['J56'].value)
+            amount = parse_amount(amount_cell.value)
         except (ValueError, TypeError):
             pass
 
@@ -2793,6 +3200,7 @@ def extract_info_from_excel(xlsx_path, db_df):
                                 try:
                                     amount = parse_amount(adj.value)
                                     if amount != 0.0:
+                                        amount_cell = adj
                                         break
                                 except (ValueError, TypeError):
                                     pass
@@ -2813,13 +3221,24 @@ def extract_info_from_excel(xlsx_path, db_df):
         # Cell value takes priority over filename hint
         name_hint = name_from_cell or name_from_file
 
-        db_names = db_df['NOMBRE'].dropna().astype(str).tolist()
-        final_name, status, ambiguous_candidates = find_best_match(name_hint, db_names, db_df, "")
-
+        if not math.isfinite(amount):
+            amount = 0.0
+        amount = round(amount, 2)
+        if metadata is not None:
+            metadata.update(nombre=name_from_cell or "", importe=amount, confirmable=amount > 0)
+            # En un formato de Excel «[$€-... ]» el primer dólar solo introduce la moneda.
+            number_format = re.sub(r"\[\$([^-]*)(?:-[^\]]*)?\]", r"\1", amount_cell.number_format)
+            restrict_legacy(metadata, filename, f"{amount_cell.value} {number_format}")
+            if amount <= 0:
+                metadata.update(estado="SIN IMPORTE", motivo="No se ha encontrado un saldo positivo en el Excel")
+        final_name, status, ambiguous_candidates = find_best_match(name_hint, db_df["NOMBRE"], db_df,
+                                                                  directory=directory)
         return final_name, amount, status, ambiguous_candidates
 
     except Exception as e:
-        print(f"Excel extraction error ({os.path.basename(xlsx_path)}): {e}")
+        if metadata is not None:
+            metadata.update(estado="NO LEGIBLE", motivo="No se pudo leer el Excel", importe=0.0, confirmable=False)
+        print(f"Error al leer el Excel ({os.path.basename(xlsx_path)}): {e}")
         return None, 0.0, "ERROR", None
 
 
@@ -2841,106 +3260,81 @@ def extract_pdf_amount(pages):
     return max(amounts, default=0.0)
 
 
-def extract_info_from_pdf(pdf_path, db_df):
+def extract_info_from_pdf(pdf_path, db_df, *, metadata=None, directory=None):
+    """Reconoce la cabecera de Informe de Gastos antes de probar el formato antiguo."""
     try:
         reader = pypdf.PdfReader(pdf_path)
-        # Keep page boundaries: an attachment must not supply the report's total.
-        pages = [page.extract_text() or "" for page in reader.pages]
-        text = "\n".join(pages)
-        amount = extract_pdf_amount(pages)
-
-        # 2. Name - Extract from PDF content first (most reliable), then filename
         filename = os.path.basename(pdf_path)
-        name_from_pdf = None
-        name_from_file = None
-
-        # Priority 1: "Nombre: XXX" inside the PDF (expense report format)
-        name_match = _RE_NOMBRE.search(text)
-        if name_match:
-            extracted = name_match.group(1).strip().upper()
-            extracted = re.split(r"\n|Fecha:|Semestre:|Programa", extracted)[0].strip()
-            if len(extracted) > 2:
-                name_from_pdf = extracted
-
-        # Priority 2: Filename patterns
-        parts = filename.replace('.pdf', '').replace('.PDF', '').split('_')
-        if len(parts) >= 2:
-            candidate = parts[1].strip()
-            if len(candidate) > 2 and not candidate.isdigit():
-                name_from_file = candidate.replace('.', ' ').strip().upper()
-
-        name_from_file = name_from_pdf or name_from_file
-
-        db_names = db_df['NOMBRE'].dropna().astype(str).tolist()
-        final_name, status, ambiguous_candidates = find_best_match(name_from_file, db_names, db_df, text)
-
-        return final_name, amount, status, ambiguous_candidates
-
-    except Exception as e:
-        print(f"PDF extraction error ({os.path.basename(pdf_path)}): {e}")
+        report, text = read_report(reader.pages, filename)
+        if report is not None:
+            hint, amount = report.get("nombre"), report["importe"]
+            if metadata is not None:
+                metadata.update(report)
+            if review_only(report):
+                return hint, amount, report["estado"], None
+        else:
+            # En documentos antiguos solo se admite la primera página, nunca los adjuntos.
+            amount = extract_pdf_amount([text])
+            match = re.search(r"(?im)^(?:nombre|name):\s*([^\n]+)", text)
+            parts = os.path.splitext(filename)[0].split("_")
+            hint = match[1].strip() if match else (parts[1].strip() if len(parts) >= 2 else "")
+            if metadata is not None:
+                metadata.update(tipo="PDF anterior", nombre=match[1].strip() if match else "",
+                                importe=amount, estado="REVISAR PDF",
+                                motivo="Formato no reconocido. Verifica el importe y el proveedor",
+                                confirmable=amount > 0)
+                restrict_legacy(metadata, filename, text)
+        name, status, candidates = find_best_match(hint, db_df["NOMBRE"], db_df, directory=directory)
+        return name, amount, status, candidates
+    except Exception as exc:
+        print(f"Error al leer el PDF ({os.path.basename(pdf_path)}): {exc}")
+        if metadata is not None:
+            metadata.update(tipo="PDF", estado="NO LEGIBLE", motivo="No se pudo leer el PDF", importe=0.0)
         return None, 0.0, "ERROR", None
 
-def find_best_match(name_from_file, db_names, db_df=None, pdf_text=""):
-        final_name = None
-        status = "NO_ENCONTRADO"
-        ambiguous_candidates = None
-        
-        if name_from_file:
-            norm_target = normalize_text(name_from_file)
-            
-            scored_candidates = []
-            for db_name in db_names:
-                norm_db = normalize_text(db_name)
-                if norm_target == norm_db:
-                    score = 1.0
-                elif norm_target in norm_db:
-                    score = 0.95
-                else:
-                    score = difflib.SequenceMatcher(None, norm_target, norm_db).ratio()
-                
-                if score > 0.6:
-                    scored_candidates.append( (score, db_name) )
-            
-            scored_candidates.sort(key=lambda x: x[0], reverse=True)
-            
-            if not scored_candidates:
-                final_name = name_from_file
-                status = "NO_ENCONTRADO"
-            elif len(scored_candidates) == 1:
-                final_name = scored_candidates[0][1]
-                status = "OK"
-            else:
-                top1_score, top1_name = scored_candidates[0]
-                top2_score, top2_name = scored_candidates[1]
-                
-                if (top1_score > 0.9 and top1_score > top2_score) or top1_score - top2_score > 0.15:
-                    final_name = top1_name
-                    status = "OK"
-                else:
-                    ambiguous_set = [n for s, n in scored_candidates if top1_score - s < 0.05]
-                    
-                    if db_df is not None:
-                        ibans = db_df[db_df['NOMBRE'].isin(ambiguous_set)]['IBAN'].map(normalize_iban).unique()
-                        if len(ibans) == 1:
-                            final_name = top1_name
-                            status = "OK"
-                        else:
-                            final_name = f"AMBIGUO: {', '.join(ambiguous_set[:3])}"
-                            status = "AMBIGUO"
-                            ambiguous_candidates = ambiguous_set
-                    else:
-                        final_name = f"AMBIGUO: {', '.join(ambiguous_set[:3])}"
-                        status = "AMBIGUO"
-                        ambiguous_candidates = ambiguous_set
 
-        else:
-             status = "NO_ENCONTRADO"
-             for n in sorted(db_names, key=len, reverse=True):
-                 if normalize_text(n) in normalize_text(pdf_text):
-                     final_name = n
-                     status = "OK_TEXT"
-                     break
-        return final_name, status, ambiguous_candidates
+def find_best_match(name_from_file, db_names, db_df=None, pdf_text="", *, directory=None):
+    """Solo una coincidencia exacta con una cuenta única puede rellenar el IBAN."""
+    target = provider_key(name_from_file)
+    if not target:
+        return None, "NO_ENCONTRADO", None
+    if db_df is not None:
+        directory = directory or AccountIndex(db_df)
+        if target in directory.by_name:
+            row = directory.unique(name_from_file)
+            if row is not None:
+                return row["NOMBRE"], "OK", None
+            return name_from_file, "AMBIGUO", [name_from_file]
+    names = list(dict.fromkeys(name for name in db_names if provider_key(name)))
+    if directory is None:
+        exact = [name for name in names if provider_key(name) == target]
+        if len(exact) == 1:
+            return exact[0], "OK", None
+        if exact:
+            return name_from_file, "AMBIGUO", exact
+
+    # Una similitud alta sugiere un candidato, nunca autoriza elegir una cuenta.
+    scores = []
+    target = normalize_text(name_from_file)
+    for name in names:
+        key = normalize_text(name)
+        score = 0.95 if target in key else difflib.SequenceMatcher(None, target, key).ratio()
+        if score > 0.6:
+            scores.append((score, name))
+    if scores:
+        scores.sort(key=lambda pair: pair[0], reverse=True)
+        return name_from_file, "AMBIGUO", [name for score, name in scores if score >= scores[0][0] - 0.15][:12]
+    return name_from_file, "NO_ENCONTRADO", None
+
+
+def default_for_record(record, config):
+    report = record.get("INFORME") or {}
+    if report.get("tipo") == "Gastos":
+        base, include = concept_settings(config)
+        description = report.get("descripcion", "") if include else ""
+        return f"{base} {description}".strip()
+    return build_default_concept(record["FILENAME"], config)
+
 
 def generate_remesa_data(folder_path, db_df, progress_callback=None, config=None, db_path=None):
     results = []
@@ -2954,26 +3348,36 @@ def generate_remesa_data(folder_path, db_df, progress_callback=None, config=None
     )
     if 'NOMBRE' not in db_df.columns: return []
 
+    directory = AccountIndex(db_df)
     total = len(files)
     for i, filename in enumerate(files, 1):
         if progress_callback:
             progress_callback(i, total)
         filepath = os.path.join(folder_path, filename)
+        report = {}
         if filename.lower().endswith('.xlsx'):
-            extracted_name, amount, status, ambiguous_candidates = extract_info_from_excel(filepath, db_df)
+            report = {"tipo": "Excel anterior", "estado": "REVISAR PAGO",
+                      "motivo": "Verifica el reembolso, la divisa y la forma de pago"}
+            extracted_name, amount, status, ambiguous_candidates = extract_info_from_excel(
+                filepath, db_df, metadata=report, directory=directory)
+            if status == "DIRECTORIO":
+                continue
         else:
-            extracted_name, amount, status, ambiguous_candidates = extract_info_from_pdf(filepath, db_df)
+            extracted_name, amount, status, ambiguous_candidates = extract_info_from_pdf(
+                filepath, db_df, metadata=report, directory=directory)
         
         iban = ""
-        concept = build_default_concept(filename, config)
+        if review_only(report):
+            results.append({"FILENAME": filename, "FULLPATH": filepath, "NOMBRE": report.get("nombre", ""),
+                            "IMPORTE": report.get("peticion", amount), "IBAN": "", "INFORME": report,
+                            "CONCEPTO_NORMA": report.get("descripcion", ""), "CONCEPTO_ORIGEN": CONCEPT_AUTO})
+            continue
+        concept = default_for_record({"INFORME": report, "FILENAME": filename}, config)
         concept_origin = CONCEPT_AUTO
         candidates_list = None
         
-        if status == "OK_TEXT" and find_db_row(db_df, extracted_name) is None:
-            status = "AMBIGUO"
-            ambiguous_candidates = [n for n in db_df["NOMBRE"] if normalize_text(n) == normalize_text(extracted_name)]
         if status.startswith("OK"):
-            row = db_df[db_df['NOMBRE'] == extracted_name].iloc[0]
+            row = directory.unique(extracted_name)
             # clean_db_value evita que un NaN de pandas acabe como "nan" en el banco
             iban = clean_db_value(row.get('IBAN'))
             db_concept = clean_db_value(row.get('CONCEPTO_NORMA'))
@@ -2984,15 +3388,15 @@ def generate_remesa_data(folder_path, db_df, progress_callback=None, config=None
             extracted_name = "REVISAR: " + extracted_name
             iban = "AMBIGUO"
             if ambiguous_candidates:
-                choices = db_df.loc[db_df["NOMBRE"].isin(ambiguous_candidates), ["NOMBRE", "IBAN"]]
-                candidates_list = [(name, clean_db_value(iban)) for name, iban in
-                                   choices.drop_duplicates().itertuples(index=False, name=None)]
+                candidates_list = list(dict.fromkeys((name, iban) for name, iban, _, _
+                                                     in directory.choices(ambiguous_candidates)))
         else:
             extracted_name = extracted_name or f"NO NAME ({filename})"
             iban = "NO ENCONTRADO"
 
         results.append({
             'FILENAME': filename,
+            'INFORME': report,
             'FULLPATH': filepath,
             'NOMBRE': extracted_name,
             'IBAN': iban,
@@ -3001,13 +3405,16 @@ def generate_remesa_data(folder_path, db_df, progress_callback=None, config=None
             'CONCEPTO_ORIGEN': concept_origin,
             'AMBIGUOUS_CANDIDATES': candidates_list
         })
+        review_account(results[-1], directory)
     return results
 
 def save_to_excel(results, template_path, output_prefix):
     if not results:
         return None
+    requests = [r for r in results if is_request(r)]
+    results = [r for r in results if not is_request(r)]
     columns = ["NOMBRE", "IBAN", "IMPORTE", "CONCEPTO_NORMA"]
-    if os.path.exists(template_path):
+    if results and os.path.exists(template_path):
         columns = pd.read_excel(template_path, engine="openpyxl", nrows=0).columns.tolist()
         missing = {"NOMBRE", "IBAN", "IMPORTE"} - set(columns)
         if missing:
@@ -3025,9 +3432,13 @@ def save_to_excel(results, template_path, output_prefix):
              for tag, color in [("ok", "E4F6F1"), ("warn", "FFF1C7"), ("error", "FFE2DE")]}
     duplicates = {id(r) for _, group in find_duplicate_payments(results) for r in group}
     for i, record in enumerate(results, 2):
-        tag = "warn" if id(record) in duplicates else payment_issue(record)[1]
+        _, tag, problem, _ = payment_issue(record)
+        if id(record) in duplicates:
+            tag = "warn"
         for j, key in enumerate(columns, 1):
             value = record.get(key) if key in ("NOMBRE", "IBAN", "IMPORTE", "CONCEPTO_NORMA") else None
+            if problem and key in ("IBAN", "IMPORTE"):
+                value = None
             cell = sheet.cell(i, j, value)
             if isinstance(value, str):
                 cell.data_type = "s"
@@ -3037,6 +3448,60 @@ def save_to_excel(results, template_path, output_prefix):
     for col in sheet.columns:
         width = max(len(str(cell.value or "")) for cell in col)
         sheet.column_dimensions[col[0].column_letter].width = min(90, width + 4)
+    if any(row.get("INFORME") for row in results):
+        review = workbook.create_sheet("Revisión")
+        review.freeze_panes = "B2"
+        review.append(["Archivo", "Tipo", "Forma de pago", "Divisa", "Gastos", "Provisión", "Devolución",
+                       "Saldo", "En SEPA (€)", "Estado", "Motivo", "Nombre del informe", "Beneficiario",
+                       "Fila de la base", "Últimos 4 del IBAN", "Revisión manual"])
+        for cell in review[1]:
+            cell.font = Font(bold=True, color="FFFFFF")
+            cell.fill = PatternFill("solid", fgColor="112940")
+        for i, record in enumerate(results, 2):
+            report = record.get("INFORME") or {}
+            status, tag, problem, reason = payment_issue(record)
+            checks = []
+            if record.get("CUENTA_VERIFICADA") and record.get("CUENTA_VERIFICADA") == record.get("REFERENCIA_CUENTA"):
+                checks.append("Cuenta")
+            if record.get("PAGO_CONFIRMADO") == confirmed_payment(record):
+                checks.append("Forma de pago")
+            if id(record) in duplicates:
+                status, tag, reason = "POSIBLE DUPLICADO", "warn", "Mismo IBAN e importe en varios pagos"
+            iban = normalize_iban(record["IBAN"])
+            values = [record["FILENAME"], report.get("tipo", "Excel"), report.get("metodo"),
+                      report.get("moneda"), report.get("gastos"), report.get("anticipo"),
+                      report.get("devolucion"), report.get("reembolso", report.get("importe") or None),
+                      None if problem else float(f"{record['IMPORTE']:.2f}"), status, reason,
+                      report.get("nombre"), record["NOMBRE"], record.get("FILA_CUENTA"),
+                      iban[-4:] if iban_is_valid(iban) else None, " y ".join(checks)]
+            for j, value in enumerate(values, 1):
+                cell = review.cell(i, j, value)
+                if isinstance(value, str):
+                    cell.data_type = "s"
+                if 5 <= j <= 9:
+                    cell.number_format = "#,##0.00"
+                cell.fill = fills[tag]
+        review.auto_filter.ref = review.dimensions
+        for column, width in zip("ABCDEFGHIJKLMNOP", (42, 18, 24, 11, 15, 15, 15, 15, 17, 24, 65, 36, 36, 19, 23, 32)):
+            review.column_dimensions[column].width = width
+    if requests:
+        request_sheet = workbook.create_sheet("Peticiones")
+        request_sheet.freeze_panes = "B2"
+        request_sheet.append(["Archivo", "Solicitante", "Fecha", "Descripción", "Solicitado", "Divisa", "Fuera de SEPA"])
+        for cell, width in zip(request_sheet[1], (38, 34, 16, 48, 18, 12, 72)):
+            cell.font = Font(bold=True, color="FFFFFF")
+            cell.fill = PatternFill("solid", fgColor="006C65")
+            request_sheet.column_dimensions[cell.column_letter].width = width
+        for row in requests:
+            report = row["INFORME"]
+            request_sheet.append([row["FILENAME"], report.get("nombre"), report.get("fecha"), report.get("descripcion"),
+                                  report.get("peticion"), report.get("moneda"), report.get("motivo")])
+            for cell in request_sheet[request_sheet.max_row]:
+                if isinstance(cell.value, str):
+                    cell.data_type = "s"
+        request_sheet.auto_filter.ref = request_sheet.dimensions
+        if not results:
+            workbook.remove(sheet)
     workbook.save(output_file)
     return output_file
 

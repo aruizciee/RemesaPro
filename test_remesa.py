@@ -16,6 +16,7 @@ import process_remesa as app
 ES = "ES9121000418450200051332"
 DE = "DE89370400440532013000"
 CONFIG = {"sepa_nombre": "Empresa", "sepa_iban": ES, "sepa_cif": "A12345678"}
+RESTORE_SESSION = app.RemesaApp.load_session
 
 
 def payment(name="Inés", amount=10, iban=ES, filename="Informe.pdf"):
@@ -224,6 +225,13 @@ class Window(unittest.TestCase):
         self.assertIs(ui.current_results, previous)
         expense(self.folder / "Gasto.xlsx")
         self.run_analysis()
+        # El Excel antiguo no identifica la forma de pago.
+        self.assertEqual(ui.total_label["text"], "0,00 €")
+        self.assertEqual(ui.current_results[0]["IMPORTE"], 1234.56)
+        ui._open_row_dialog(0)
+        edit = next(w for w in self.root.winfo_children() if isinstance(w, app.EditDialog))
+        edit.confirm_var.set(True)
+        edit.save()
         self.assertEqual(ui.total_label["text"], "1.234,56 €")
         self.assertEqual(len(ui.current_results), 1)
         self.assertEqual(ui.source[1], str(db))
@@ -290,8 +298,8 @@ class Window(unittest.TestCase):
         row["AMBIGUOUS_CANDIDATES"] = [("Inés", ES), ("Inés", DE)]
         ui._open_row_dialog(1)
         dialog = next(w for w in self.root.winfo_children() if isinstance(w, app.AmbiguityResolverDialog))
-        dialog.listbox.selection_clear(0, "end")
-        dialog.listbox.selection_set(1)
+        self.assertFalse(dialog.table.selection())
+        dialog.table.selection_set("1")
         dialog.select()
         self.assertEqual(row["IBAN"], DE)
         self.assertEqual(row["CONCEPTO_NORMA"], "Otro")
@@ -326,3 +334,220 @@ class Window(unittest.TestCase):
         self.assertFalse(other.exists())
         ui.save_session()
         self.assertEqual(json.loads(self.session.read_text())["db"], str(first))
+
+    def test_requests_are_read_only_and_disable_sepa(self):
+        ui = self.ui
+        request = dict(payment(), INFORME={"tipo": "Petición", "nombre": "Inés", "estado": "PETICIÓN", "peticion": 10,
+                                          "importe": 10, "moneda": "EUR", "motivo": "Fuera de SEPA"})
+        ui.current_results = [payment(), request]
+        ui.refresh_table()
+        self.assertEqual(list(ui._item_by_index), [0])
+        ui._filter("issues")
+        self.assertFalse(ui._item_by_index)
+        ui._filter("requests")
+        self.assertEqual(list(ui._item_by_index), [1])
+        ui._select_indices([1])
+        self.assertTrue(ui.btn_sepa.instate(["disabled"]))
+        self.assertTrue(ui.btn_sepa_preview.instate(["disabled"]))
+        self.assertEqual(ui.total_label["text"], "10,00 €")
+        with patch.object(app, "generate_sepa_xml") as generate, patch.object(ui, "_clipboard_get") as clipboard:
+            ui._paste_cells()
+            ui._paste_provider()
+            ui._delete_selected_row()
+            ui.generate_sepa()
+            clipboard.assert_not_called()
+            generate.assert_not_called()
+        self.assertEqual(len(ui.current_results), 2)
+        ui._open_row_dialog(1)
+        dialog = next(w for w in self.root.winfo_children() if isinstance(w, app.ReadOnlyDialog))
+        self.assertFalse(hasattr(dialog, "iban_var"))
+        dialog.destroy()
+        ui._filter("all")
+        self.assertTrue(ui.btn_sepa.instate(["!disabled"]))
+
+    def test_account_review_search_copy_and_no_overwrite(self):
+        ui = self.ui
+        book = self.folder / "db.xlsx"
+        copy = self.folder / "Copia.xlsx"
+        pd.DataFrame([payment(), payment("INÉS"), payment("Pedro", iban=DE)]).to_excel(book, index=False)
+        before = book.read_bytes()
+        ui.db_var.set(str(book))
+        ui.open_accounts()
+        dialog = next(w for w in self.root.winfo_children() if isinstance(w, app.AccountsDialog))
+        self.assertTrue(dialog.clean_button.instate(["!disabled"]))
+        dialog.query.set("ines")
+        self.assertEqual(len(dialog.table.get_children()), 2)
+        dialog.query.set(DE[-4:])
+        self.assertEqual(len(dialog.table.get_children()), 1)
+        dialog.only_issues.set(True)
+        dialog.render()
+        self.assertFalse(dialog.table.get_children())
+        dialog.query.set("")
+        self.assertEqual(len(dialog.table.get_children()), 2)
+        with patch.object(app.filedialog, "asksaveasfilename", return_value=str(book)):
+            dialog.copy_clean()
+        self.dialog.showwarning.assert_called_once()
+        with patch.object(app.filedialog, "asksaveasfilename", return_value=str(copy)):
+            dialog.copy_clean()
+        self.assertEqual(book.read_bytes(), before)
+        self.assertEqual(len(app.read_database(copy)), 2)
+        self.assertEqual(ui.db_var.get(), str(book))
+        self.assertTrue(dialog.clean_button.instate(["disabled"]))
+        dialog.use_book()
+        self.assertEqual(ui.db_var.get(), str(copy))
+
+    def test_shared_iban_no_preselection_and_explicit_choice(self):
+        ui = self.ui
+        ui.loaded_db_df = pd.DataFrame([payment(), payment("Ana")])
+        row = dict(payment(iban="AMBIGUO"), AMBIGUOUS_CANDIDATES=[("Inés", ES)])
+        ui.current_results = [row]
+        ui.refresh_table()
+        ui._open_row_dialog(0)
+        dialog = next(w for w in self.root.winfo_children() if isinstance(w, app.AmbiguityResolverDialog))
+        self.assertFalse(dialog.table.selection())
+        dialog.select()
+        self.assertFalse(app.is_payable(row))
+        dialog.table.selection_set("0")
+        self.root.update()
+        self.assertIn("Ana", dialog.notice["text"])
+        dialog.select()
+        self.assertTrue(app.is_payable(row))
+        self.assertEqual(row["FILA_CUENTA"], 2)
+        ui._open_row_dialog(0)
+        edit = next(w for w in self.root.winfo_children() if isinstance(w, app.EditDialog))
+        self.assertTrue(edit.account_check.get())
+        edit.account_check.set(False)
+        edit.save()
+        self.assertFalse(app.is_payable(row))
+        self.assertFalse(row.get("CUENTA_VERIFICADA"))
+
+    def test_changing_workbook_after_analysis_blocks_all_exports(self):
+        for action, target in [("generate_sepa", "generate_sepa_xml"), ("preview_sepa", "build_sepa_xml"),
+                               ("save_results", "save_to_excel")]:
+            with self.subTest(action=action):
+                ui = self.ui
+                db = self.folder / "base.xlsx"
+                ui.current_results = [payment()]
+                ui.loaded_db_df = pd.DataFrame([payment()])
+                ui.loaded_db_df.to_excel(db, index=False)
+                ui.source = (str(self.folder), str(db))
+                ui._filter("all")
+                pd.DataFrame([payment(iban=DE)]).to_excel(db, index=False)
+                with patch.object(app, target) as export:
+                    getattr(ui, action)()
+                    export.assert_not_called()
+                self.assertEqual(ui.view, "issues")
+                self.assertEqual(ui.current_results[0]["IBAN"], ES)
+                self.assertEqual(ui.total_label["text"], "0,00 €")
+                self.assertEqual(app.payment_issue(ui.current_results[0])[0], "REVISAR CUENTA")
+
+    def test_clipboard_replaces_old_copy_and_checks_original_report_name(self):
+        ui = self.ui
+        row = dict(payment(), INFORME={"nombre": "Inés", "tipo": "Gastos", "moneda": "EUR", "importe": 10,
+                                      "metodo": "Transferencia"}, CONCEPTO_ORIGEN=app.CONCEPT_FROM_DB)
+        ui.current_results = [row]
+        ui.loaded_db_df = pd.DataFrame([payment(), payment("Ana", iban=DE)])
+        ui.refresh_table()
+        ui._select_indices([0])
+        ui._copy_provider()
+        with patch.object(ui, "_clipboard_get", return_value=f"Ana\t{DE}\r\n"):
+            ui._paste_provider()
+        self.assertEqual(row["IBAN"], DE)
+        self.assertEqual(row["NOMBRE"], "Ana")
+        self.assertEqual(row["CONCEPTO_NORMA"], app.DEFAULT_CONCEPT)
+        self.assertEqual(app.payment_issue(row)[0], "REVISAR CUENTA")
+        ui._open_row_dialog(0)
+        edit = next(w for w in self.root.winfo_children() if isinstance(w, app.EditDialog))
+        self.assertFalse(edit.account_check.get())
+        edit.account_check.set(True)
+        edit.save()
+        self.assertTrue(app.is_payable(row))
+        for value in ("", "Solo nombre", f"Inés\t{ES}\nAna\t{DE}"):
+            with patch.object(ui, "_clipboard_get", return_value=value):
+                ui._paste_provider()
+            self.assertEqual(row["NOMBRE"], "Ana")
+
+    def test_paste_amount_does_not_override_balance(self):
+        ui = self.ui
+        ui.current_results = [dict(payment(), INFORME={"nombre": "Inés", "tipo": "Gastos", "moneda": "EUR",
+                                                      "importe": 10, "metodo": "Transferencia"})]
+        ui.refresh_table()
+        ui._select_indices([0])
+        ui._focus_column = "nombre_db"
+        with patch.object(ui, "_clipboard_get", return_value=f"Ana\t{DE}\t900,00"):
+            ui._paste_cells()
+        self.assertEqual(ui.current_results[0]["NOMBRE"], "Inés")
+        self.assertEqual(ui.current_results[0]["IMPORTE"], 10)
+        self.dialog.showerror.assert_called_once()
+
+    def test_missing_source_book_cannot_export(self):
+        self.ui.source = (str(self.folder), str(self.folder / "ausente.xlsx"))
+        with patch.object(app, "build_sepa_xml") as build:
+            self.ui.preview_sepa()
+            build.assert_not_called()
+        self.dialog.showerror.assert_called_once()
+
+    def test_autocomplete_never_accepts_first_partial_match_on_tab(self):
+        chosen = []
+        entry = app.AutocompleteEntry(self.root, values=["Ana Pérez", "Ana Peña"], on_select=chosen.append)
+        entry.pack()
+        entry.insert(0, "Ana")
+        entry.show_list()
+        self.root.update()
+        self.assertFalse(entry._listbox.curselection())
+        entry._on_tab(None)
+        self.assertEqual(chosen, [])
+        self.assertEqual(entry.get(), "Ana")
+        entry.show_list()
+        self.root.update()
+        entry._move_selection(1)
+        entry._on_return(None)
+        self.assertEqual(len(chosen), 1)
+        self.assertEqual(entry.get(), chosen[0])
+
+    def test_conflicting_manual_concepts_cannot_overwrite_the_default(self):
+        ui = self.ui
+        ui.loaded_db_df = pd.DataFrame([payment()])
+        ui.current_results = [dict(payment(), CONCEPTO_ORIGEN=app.CONCEPT_MANUAL, CONCEPTO_NORMA=value)
+                              for value in ("Alojamiento", "Viaje")]
+        self.assertEqual(ui._pending_concept_updates(), [])
+
+    def test_restored_accounts_use_current_book_and_legacy_rows_are_held(self):
+        ui = self.ui
+        book = self.folder / "db.xlsx"
+        pd.DataFrame([payment(iban=DE)]).to_excel(book, index=False)
+        ui.source = (str(self.folder), str(book))
+        modern = dict(payment(), INFORME={"tipo": "Gastos", "moneda": "EUR", "importe": 10, "nombre": "Inés",
+                                         "metodo": "Transferencia"})
+        ambiguous = dict(modern, IBAN="AMBIGUO", AMBIGUOUS_CANDIDATES=[("Inés", ES), ("Inés", DE)])
+        ui.current_results = [modern, payment(iban=ES), ambiguous]
+        ui.save_session()
+        self.assertNotIn(DE, self.session.read_text())
+        ui.current_results = []
+        RESTORE_SESSION(ui)
+        modern, previous, ambiguous = ui.current_results
+        self.assertEqual(app.payment_issue(modern)[0], "REVISAR CUENTA")
+        self.assertEqual(app.payment_issue(previous)[0], "REANALIZAR")
+        self.assertEqual(ui.total_label["text"], "0,00 €")
+        ui._open_row_dialog(2)
+        dialog = next(w for w in self.root.winfo_children() if isinstance(w, app.AmbiguityResolverDialog))
+        self.assertEqual(len(dialog.options), 1)
+        self.assertEqual(dialog.options[0][1], DE)
+        self.assertFalse(dialog.table.selection())
+        dialog.destroy()
+
+    def test_excluded_documents_are_read_only_including_multirow_paste(self):
+        ui = self.ui
+        report = {"tipo": "Gastos", "moneda": "EUR", "importe": 10, "nombre": "Inés",
+                  "metodo": "Tarjeta", "estado": "TARJETA", "motivo": "Pago con tarjeta"}
+        ui.current_results = [payment(), dict(payment(iban=""), INFORME=report)]
+        ui.refresh_table()
+        ui._select_indices([0, 1])
+        ui._focus_column = "iban"
+        with patch.object(ui, "_clipboard_get", return_value=DE):
+            ui._paste_cells()
+        self.assertEqual([r["IBAN"] for r in ui.current_results], [ES, ""])
+        ui._open_row_dialog(1)
+        dialog = next(w for w in self.root.winfo_children() if isinstance(w, app.ReadOnlyDialog))
+        self.assertFalse(hasattr(dialog, "iban_var"))
+        dialog.destroy()
